@@ -1127,9 +1127,20 @@ void HookSystemFactory() {
 using CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 CreateDeviceFn g_realCreateDevice = nullptr;
 
+// The module an address is in (nullptr: none).
+HMODULE ModuleAt(void* p) {
+    HMODULE m = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(p), &m);
+    return m;
+}
+
 HRESULT WINAPI HkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** out) {
+    void* const caller = _ReturnAddress();
     const HRESULT hr = g_realCreateDevice(adapter, fl, riid, out);
     if (FAILED(hr) || !out || !*out) return hr;
+    // REFramework's own test device (its D3D12 hook setup) isn't the game's. The game may create its
+    // device itself or through a helper library (AMD's AGS), so other callers count.
+    if (HMODULE m = ModuleAt(caller); m && m == GetModuleHandleW(L"dinput8.dll")) return hr;
     ID3D12Device* d = nullptr;
     if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&d)))) return hr;
     d->Release();
@@ -1141,7 +1152,9 @@ HRESULT WINAPI HkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFI
     HookDevice(d);
     CreateDeviceWrapper(d);
     OnDestroyed(d, &DeviceGone, nullptr);
-    Log("game's D3D12 device %p", static_cast<void*>(d));
+    char by[MAX_PATH] = "?";
+    if (HMODULE m = ModuleAt(caller)) GetModuleFileNameA(m, by, MAX_PATH);
+    Log("game's D3D12 device %p (created by %s)", static_cast<void*>(d), strrchr(by, '\\') ? strrchr(by, '\\') + 1 : by);
     Invoke<addon_event::init_device>(Dev());
     return hr;
 }
@@ -1171,6 +1184,41 @@ HRESULT WINAPI HkFactory1(REFIID riid, void** out) {
 HRESULT WINAPI HkFactory2(UINT flags, REFIID riid, void** out) {
     HookSystemFactory();
     return g_realFactory2(flags, riid, out);
+}
+
+// Points <name> in a module's export table at <hook> (through a jump stub within 2 GB above the
+// module: export entries are 32-bit offsets from its base), so whoever looks it up from now on
+// (GetProcAddress, from any module) gets the hook. *orig gets the real function.
+bool PatchExport(HMODULE m, const char* name, void* hook, void** orig) {
+    auto* base = reinterpret_cast<uint8_t*>(m);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir.VirtualAddress) return false;
+    auto* exp = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+    auto* names = reinterpret_cast<DWORD*>(base + exp->AddressOfNames);
+    auto* ords = reinterpret_cast<WORD*>(base + exp->AddressOfNameOrdinals);
+    auto* funcs = reinterpret_cast<DWORD*>(base + exp->AddressOfFunctions);
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        if (strcmp(reinterpret_cast<const char*>(base + names[i]), name)) continue;
+        DWORD* slot = &funcs[ords[i]];
+        // A stub above the module, within reach of a 32-bit offset.
+        uint8_t* stub = nullptr;
+        const uintptr_t start = (reinterpret_cast<uintptr_t>(base) + nt->OptionalHeader.SizeOfImage + 0xFFFF) & ~uintptr_t(0xFFFF);
+        for (uintptr_t a = start; a < reinterpret_cast<uintptr_t>(base) + 0x7FFF0000 && !stub; a += 0x10000)
+            stub = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(a), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        if (!stub) return false;
+        const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]
+        memcpy(stub, jmp, 6);
+        memcpy(stub + 6, &hook, sizeof(void*));
+        FlushInstructionCache(GetCurrentProcess(), stub, 16);
+        *orig = base + *slot;
+        DWORD old;
+        if (!VirtualProtect(slot, sizeof(DWORD), PAGE_READWRITE, &old)) return false;
+        *slot = static_cast<DWORD>(stub - base);
+        VirtualProtect(slot, sizeof(DWORD), old, &old);
+        return true;
+    }
+    return false;
 }
 
 // Replaces every slot of the game's import table that holds <target>.
@@ -1223,8 +1271,16 @@ void InstallEarly(HMODULE) {
         if (g_realFactory1) f1 = PatchIat(reinterpret_cast<void*>(g_realFactory1), reinterpret_cast<void*>(&HkFactory1));
         if (g_realFactory2) f2 = PatchIat(reinterpret_cast<void*>(g_realFactory2), reinterpret_cast<void*>(&HkFactory2));
     }
-    Log("hooks installed (GetProcAddress imports %d, CreateDXGIFactory1/2 %d/%d)%s", n, f1, f2,
-        GetModuleHandleW(L"d3d12.dll") ? " - d3d12.dll was already loaded" : "");
+    // d3d12.dll loaded already (REFramework or ReShade loaded it): its export itself is pointed at the
+    // hook, for games that look D3D12CreateDevice up from another module (Village: not re8.exe).
+    bool exported = false;
+    if (HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll")) {
+        void* real = nullptr;
+        exported = PatchExport(d3d12, "D3D12CreateDevice", reinterpret_cast<void*>(&HkD3D12CreateDevice), &real);
+        if (exported) g_realCreateDevice = reinterpret_cast<CreateDeviceFn>(real);
+    }
+    Log("hooks installed (GetProcAddress imports %d, CreateDXGIFactory1/2 %d/%d, d3d12.dll export %s)", n, f1, f2,
+        exported ? "patched" : GetModuleHandleW(L"d3d12.dll") ? "NOT patched" : "later (not loaded yet)");
 }
 
 void Uninstall() {}
