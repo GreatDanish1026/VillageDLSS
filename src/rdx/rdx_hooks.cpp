@@ -1016,6 +1016,7 @@ HRESULT STDMETHODCALLTYPE HkResize(IDXGISwapChain* sc, UINT n, UINT w, UINT h, D
     Swapchain* sw = SwapchainOf(sc);
     if (sw) Invoke<addon_event::destroy_swapchain>(static_cast<swapchain*>(sw), true);
     const HRESULT hr = O<decltype(&HkResize)>(sc, kScResizeBuffers)(sc, n, w, h, f, flags);
+    if (sw) Log("swapchain resized: %u buffers %ux%u format %d -> 0x%08lx", n, w, h, f, static_cast<unsigned long>(hr));
     if (sw && SUCCEEDED(hr)) Invoke<addon_event::init_swapchain>(static_cast<swapchain*>(sw), true);
     return hr;
 }
@@ -1024,6 +1025,7 @@ HRESULT STDMETHODCALLTYPE HkResize1(IDXGISwapChain3* sc, UINT n, UINT w, UINT h,
     Swapchain* sw = SwapchainOf(sc);
     if (sw) Invoke<addon_event::destroy_swapchain>(static_cast<swapchain*>(sw), true);
     const HRESULT hr = O<decltype(&HkResize1)>(sc, kScResizeBuffers1)(sc, n, w, h, f, flags, mask, queues);
+    if (sw) Log("swapchain resized (1): %u buffers %ux%u format %d -> 0x%08lx", n, w, h, f, static_cast<unsigned long>(hr));
     if (sw && SUCCEEDED(hr)) Invoke<addon_event::init_swapchain>(static_cast<swapchain*>(sw), true);
     return hr;
 }

@@ -259,6 +259,15 @@ bool IsDead(ID3D12Resource* r) {
     return g_dead.count(r) != 0;
 }
 
+void MarkAlive(ID3D12Resource* r) {
+    {
+        std::shared_lock<std::shared_mutex> lock(g_resMutex);
+        if (!g_dead.count(r)) return;
+    }
+    std::unique_lock<std::shared_mutex> lock(g_resMutex);
+    g_dead.erase(r);
+}
+
 ID3D12Resource* ResourceAtVa(uint64_t va, uint64_t* offset) {
     std::shared_lock<std::shared_mutex> lock(g_resMutex);
     auto it = g_vas.upper_bound(va);
