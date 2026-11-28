@@ -939,10 +939,6 @@ resource Swapchain::get_back_buffer(uint32_t index) {
     ID3D12Resource* r = nullptr;
     if (FAILED(sc_->GetBuffer(index, IID_PPV_ARGS(&r))) || !r) return resource{0};
     r->Release();  // the swapchain keeps it alive (as ReShade's handles)
-    // DXGI makes back buffers itself (not through the hooks): after a resize one can sit where a
-    // freed game resource was, which the tracking remembers as dead (its description then read as
-    // empty, and upscaling stopped at the render size in Village after a fullscreen switch).
-    MarkAlive(r);
     return resource{reinterpret_cast<uintptr_t>(r)};
 }
 
