@@ -136,7 +136,15 @@ void LogFault(const char* what, EXCEPTION_POINTERS* e, void* const* frames, USHO
         ModuleOffset(e->ExceptionRecord->ExceptionAddress).c_str(), GetCurrentThreadId(),
         static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[0]),
         static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[1]));
-    for (USHORT i = 0; i < count; ++i) Log("  stack %2u: %s", i, ModuleOffset(frames[i]).c_str());
+    // The stack from the faulting frame on (the frames before it are this handler and ntdll's
+    // exception dispatch).
+    USHORT first = 0;
+    for (USHORT i = 0; i < count; ++i)
+        if (frames[i] == e->ExceptionRecord->ExceptionAddress) {
+            first = i;
+            break;
+        }
+    for (USHORT i = first; i < count; ++i) Log("  stack %2u: %s", i - first, ModuleOffset(frames[i]).c_str());
 }
 
 std::atomic<bool> g_dumped{false};
@@ -187,7 +195,7 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* e) {
         if (seen.size() >= 24 || std::find(seen.begin(), seen.end(), at) != seen.end()) return EXCEPTION_CONTINUE_SEARCH;
         seen.push_back(at);
     }
-    LogFault("fault outside " RD_PRODUCT " (may be handled)", e, frames, count < 12 ? count : 12);
+    LogFault("fault outside " RD_PRODUCT " (may be handled)", e, frames, count < 16 ? count : 16);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
