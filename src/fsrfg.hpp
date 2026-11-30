@@ -50,6 +50,10 @@ enum HudMode : int { kHudComposite, kHudPreHud, kHudOff, kHudModeCount };
 void BeforePresent(bool enable, const FrameInputs* in, ID3D12Resource* hudless, ID3D12Resource* uiMask, int hudMode,
                    unsigned bbWidth, unsigned bbHeight, DXGI_FORMAT bbFormat, bool hdr);
 
+// The last frame's inputs (kept for a frame without its own) name textures that are going away
+// (the depth copies are being replaced): they won't be reused.
+void ForgetInputs();
+
 // The game is releasing its last reference to the swapchain: frame generation and FSR's swapchain
 // context are shut down first, as AMD requires.
 void BeforeSwapchainRelease();

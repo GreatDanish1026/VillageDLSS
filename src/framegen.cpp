@@ -223,6 +223,7 @@ constexpr D3D12_RESOURCE_STATES kDepthReadState =
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
 void ReleaseDepthCopies() {
+    fsrfg::ForgetInputs();  // FSR frame generation's last inputs point at these
     for (ID3D12Resource*& r : g_depthCopy)
         if (r) r->Release(), r = nullptr;
     g_depthDesc = {};

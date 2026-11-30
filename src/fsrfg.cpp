@@ -520,7 +520,13 @@ void BeforePresent(bool enable, const FrameInputs* in, ID3D12Resource* hudless, 
     }
     g_lastPresent = now;
 
-    if (in) g_last = *in, g_haveLast = true;
+    // The last inputs are reused only at the back buffer size they came with: after a resolution
+    // change they name textures the game (and the depth copy) have freed (2.0.2: RE4, FSR frame
+    // generation crashed in the driver on the first frame at 2560x1440, which had no inputs of
+    // its own while the main view was still taken for a scope's).
+    static unsigned lastBbW = 0, lastBbH = 0;
+    if (in) g_last = *in, g_haveLast = true, lastBbW = bbWidth, lastBbH = bbHeight;
+    if (g_haveLast && (lastBbW != bbWidth || lastBbH != bbHeight)) g_haveLast = false;
     const bool want = enable && g_haveLast && bbWidth && bbHeight;
     if (!want) {
         if (g_enabled && g_fgCtx) {  // pause (this waits for the presents in flight once)
@@ -580,6 +586,11 @@ void BeforePresent(bool enable, const FrameInputs* in, ID3D12Resource* hudless, 
     Prepare(g_last, in ? in->reset : true);
     Submit(slot);
     if (g_status.rfind("prepare failed", 0) != 0) g_status = "running";
+}
+
+void ForgetInputs() {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_haveLast = false;
 }
 
 void BeforeSwapchainRelease() {
