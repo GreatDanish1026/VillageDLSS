@@ -61,6 +61,15 @@ void SetSwapchainCreators(HRESULT(STDMETHODCALLTYPE* create)(IDXGIFactory*, IUnk
                                                                          IDXGISwapChain1**));
 }
 
+// NGX's core is one per process, shared by DLSS (dlss.cpp) and Streamline's frame generation, and
+// it must see the same kind of D3D12 objects from both: with ReShade installed, Streamline may get
+// ReShade's device (through the swapchain's queue), and NGX then mixed it with D3D12's own objects
+// handed to DLSS (RE3 with frame generation: crash creating Ray Reconstruction). dlss.cpp unwraps
+// ReShade's objects for NGX only when Streamline isn't running or runs on D3D12's own device.
+bool rdx_IsD3D12Own(void* obj);  // rdx_api.cpp
+static std::atomic<int> s_slDeviceOwn{-1};  // -1: Streamline not started; 1: D3D12's own device; 0: a wrapper
+bool rd_NgxGetsD3D12Own() { return s_slDeviceOwn.load() != 0; }
+
 using namespace reshade::api;
 
 namespace rd {
@@ -1358,6 +1367,9 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
         error = "slSetD3DDevice failed (" + std::to_string(static_cast<int>(r)) + ")";
         return false;
     }
+    s_slDeviceOwn = rdx_IsD3D12Own(device) ? 1 : 0;
+    Log("frame generation: Streamline's device is %s (DLSS hands NGX the same kind)",
+        s_slDeviceOwn.load() ? "D3D12's own" : "a wrapper (ReShade's)");
     LUID luid = device->GetAdapterLuid();
     sl::AdapterInfo adapter{};
     adapter.deviceLUID = reinterpret_cast<uint8_t*>(&luid);

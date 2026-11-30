@@ -20,9 +20,14 @@
 
 // rdx_api.cpp: D3D12's own object under another layer's proxy (ReShade's), else the object itself.
 void* rdx_Native(void* obj, REFIID iid);
+// framegen.cpp: false when Streamline runs on a wrapped (ReShade's) device: NGX, shared with it,
+// then gets the wrapped objects too (as before 2.0.2), else D3D12's own.
+bool rd_NgxGetsD3D12Own();
 
 namespace dlss {
 namespace {
+
+bool g_ngxOwn = true;  // decided at Init: unwrap ReShade's objects for NGX (rd_NgxGetsD3D12Own)
 
 // Project id for NVSDK_NGX_ENGINE_TYPE_CUSTOM (any GUID identifying this application).
 constexpr const char* kProjectId = "6f1d6e2a-5b8c-4f2e-9a43-7c2b8e1d4a90";
@@ -176,13 +181,17 @@ bool CreateFeature(ID3D12GraphicsCommandList* list, const Inputs& in, Feature& f
 }  // namespace
 
 bool Init(ID3D12Device* device, std::string& error) {
-    device = static_cast<ID3D12Device*>(rdx_Native(device, __uuidof(ID3D12Device)));  // under ReShade's proxy (rdx_api.cpp)
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_initTried) {
         error = g_initError;
         return g_ready;
     }
     g_initTried = true;
+    // Once, at NGX's start: the same kind of D3D12 objects as Streamline (see rd_NgxGetsD3D12Own).
+    g_ngxOwn = rd_NgxGetsD3D12Own();
+    rd::Log("NGX gets %s", g_ngxOwn ? "D3D12's own objects (ReShade's unwrapped, if installed)"
+                                    : "ReShade's wrapped D3D12 objects, as Streamline does");
+    if (g_ngxOwn) device = static_cast<ID3D12Device*>(rdx_Native(device, __uuidof(ID3D12Device)));  // under ReShade's proxy (rdx_api.cpp)
     g_device = device;
 
     static const std::wstring dir = rd::ExeDir();
@@ -252,7 +261,7 @@ int AutoPreset(unsigned renderW, unsigned outputW) {
 }
 
 bool Evaluate(ID3D12GraphicsCommandList* list, const Inputs& requested, std::string& error) {
-    list = static_cast<ID3D12GraphicsCommandList*>(rdx_Native(list, __uuidof(ID3D12GraphicsCommandList)));
+    if (g_ngxOwn) list = static_cast<ID3D12GraphicsCommandList*>(rdx_Native(list, __uuidof(ID3D12GraphicsCommandList)));
     Inputs in = requested;
     if (in.preset == kPresetAuto) in.preset = AutoPreset(in.renderWidth, in.outputWidth);
     std::lock_guard<std::mutex> lock(g_mutex);

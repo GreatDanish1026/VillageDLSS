@@ -1018,6 +1018,8 @@ void* FieldVtable(void* const* p, int i, void** field) {
 
 }  // namespace
 
+bool rdx_IsD3D12Own(void* obj) { return obj && InD3D12(*static_cast<void**>(obj)); }
+
 void* rdx_Native(void* obj, REFIID iid) {
     if (!obj) return obj;
     if (InD3D12(*static_cast<void**>(obj))) return obj;  // already D3D12's own
