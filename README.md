@@ -1,4 +1,4 @@
-# VillageDLSS 2.0.0
+# VillageDLSS 2.0.2
 
 REFramework plugin for **Resident Evil Village** (DirectX 12) that replaces the game's TAA
 with **NVIDIA DLSS** or **AMD FSR 3.1 / FSR 4**, and adds **DLSS or FSR frame generation** and
@@ -15,6 +15,21 @@ with it.
 
 ## What's new in 2.0
 
+- **2.0.2**: crash fixes, tested in every combination of ReShade on/off, DLSS / Ray
+  Reconstruction / DLSS frame generation and FSR / FSR frame generation, with resolution changes.
+  - **Crash right after starting without ReShade and with frame generation off** (any graphics
+    card): VillageDLSS's hooks on the game's swapchain, REFramework's and Steam's overlay's called each
+    other in a loop. The game's own swapchain is now left alone and REFramework hands VillageDLSS its
+    frames.
+  - **Crash creating Ray Reconstruction with ReShade and DLSS frame generation**: NVIDIA's runtime
+    now always gets the same kind of DirectX 12 objects from DLSS as from frame generation.
+  - **Crash changing the resolution with FSR frame generation**: it reused the previous
+    frame's textures, which the resize had freed.
+  - Two fixes found in RE4DLSS 2.0.0: buffers that other code (such as a driver library)
+    creates are found, and with ReShade installed DLSS no longer mixes ReShade's objects
+    with the ones underneath.
+  - Crashes are logged in `VillageDLSS.log` with where they happened, also outside VillageDLSS, and
+    `VillageDLSS-crash.dmp` is now written properly (it was empty before).
 - **No ReShade needed.** VillageDLSS is now one REFramework plugin (`reframework\plugins\VillageDLSS.dll`)
   with its own DirectX 12 hooks; everything it does is unchanged. With ReShade installed (for
   RenoDX HDR, for example), the two work together.
@@ -88,7 +103,7 @@ copies 1.x's settings from `ReShade.ini`'s `[VillageDLSS]` section the first tim
 `VillageDLSS.addon64` and `reframework\plugins\VillageDLSS_Reflex.dll`). While `VillageDLSS.addon64`
 is still there, 2.0 stays off and says so in its menu section, so the two never run together.
 
-**With Fluffy Mod Manager**: put `VillageDLSS-2.0.0.zip` in Fluffy Mod Manager's `Games\RE8\Mods`
+**With Fluffy Mod Manager**: put `VillageDLSS-2.0.2.zip` in Fluffy Mod Manager's `Games\RE8\Mods`
 folder (or drag it onto the manager) and enable it. It installs into the game folder:
 
 - `reframework\plugins\VillageDLSS.dll` (the plugin: everything VillageDLSS does, including Reflex's
@@ -121,8 +136,8 @@ If the NVIDIA App has a DLSS model override for the game, it takes precedence ov
   still installed: DLSS at DLAA, Quality and Performance, Ray Reconstruction, FSR 3.1 upscaling, the
   effect mask, DLSS frame generation 2x, Reflex at input, the settings in REFramework's menu, and the
   game's switches into exclusive full screen (swapchain resizes). The hook layer is the same as the
-  other 2.0 RE add-ons' (RE2DLSS's also tested without ReShade). FSR frame generation is the same
-  code as 1.x; under 2.0 it's untested so far.
+  other 2.0 RE add-ons' (RE2DLSS's also tested without ReShade). 2.0.2 also tested (NVIDIA card) in every combination of ReShade on/off with DLSS, DLSS
+  frame generation, FSR and FSR frame generation, with resolution changes.
 - 2.0 is new code under the hood (its own DirectX 12 hooks in place of ReShade's): if something
   that worked in 1.3.5 doesn't, `VillageDLSS.log` next to `re8.exe` is the place to look, and 1.3.5
   can still be installed instead.
