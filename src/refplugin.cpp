@@ -15,6 +15,7 @@
 // rdx_overlay.cpp (2.0: this plugin is the whole add-on).
 void rdx_OnDrawUi(void* refwModule);
 void rd_LogPlugin(bool pre, bool post, bool ui, int apiMinor);
+void rd_InstallCrashFilter();  // main.cpp: again here, after REFramework and the game set up theirs
 
 namespace {
 
@@ -107,5 +108,6 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const Initia
                                    pre ? "ok" : "failed", post ? "ok" : "failed", ui ? "ok" : "unavailable",
                                    param->version ? param->version->major : 0, param->version ? param->version->minor : 0);
     rd_LogPlugin(pre, post, ui, param->version ? param->version->minor : -1);
+    rd_InstallCrashFilter();
     return pre;
 }

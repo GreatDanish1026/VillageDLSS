@@ -19,6 +19,7 @@
 #include <imgui.h>
 #include <reshade.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
@@ -88,9 +89,9 @@ void OpenLog() {
 
 // ---------------------------------------------------------------- crash catcher
 //
-// Logs the first access violation / illegal instruction anywhere in the process (module +
-// offset and a stack) and writes VillageDLSS-crash.dmp next to the exe. Handled exceptions the
-// game expects would also be logged, so only the first few are reported.
+// Faults with this add-on on the stack: logged (module + offset and a stack, first three) and
+// VillageDLSS-crash.dmp written next to the exe. Since 2.0.2 also faults elsewhere (each place once,
+// may be handled) and, through the unhandled-exception filter, the crash that ends the game.
 
 HMODULE g_self = nullptr;
 void* g_veh = nullptr;
@@ -121,46 +122,96 @@ struct DumpExceptionInfo {
     BOOL ClientPointers;
 };
 
+#define RD_WIDE2(x) L##x
+#define RD_WIDE(x) RD_WIDE2(x)
+
+bool IsFatalCode(DWORD code) {
+    return code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_STACK_OVERFLOW ||
+           code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_PRIV_INSTRUCTION || code == EXCEPTION_IN_PAGE_ERROR ||
+           code == 0xC0000409 /* fail fast */ || code == 0xC0000374 /* heap corruption */;
+}
+
+void LogFault(const char* what, EXCEPTION_POINTERS* e, void* const* frames, USHORT count) {
+    Log("%s 0x%08lx at %s (thread %lu), info %llx %llx", what, e->ExceptionRecord->ExceptionCode,
+        ModuleOffset(e->ExceptionRecord->ExceptionAddress).c_str(), GetCurrentThreadId(),
+        static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[0]),
+        static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[1]));
+    for (USHORT i = 0; i < count; ++i) Log("  stack %2u: %s", i, ModuleOffset(frames[i]).c_str());
+}
+
+std::atomic<bool> g_dumped{false};
+
+void WriteDump(EXCEPTION_POINTERS* e) {
+    if (g_dumped.exchange(true)) return;
+    if (HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll")) {
+        auto write = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(dbghelp, "MiniDumpWriteDump"));
+        HANDLE f = CreateFileW((g_exeDir + RD_WIDE(RD_PRODUCT) L"-crash.dmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (write && f != INVALID_HANDLE_VALUE) {
+            DumpExceptionInfo info = {GetCurrentThreadId(), e, FALSE};
+            // MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo
+            write(GetCurrentProcess(), GetCurrentProcessId(), f, 0x40 | 0x1000, &info, nullptr, nullptr);
+            Log("wrote " RD_PRODUCT "-crash.dmp");
+        }
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    }
+}
+
 LONG CALLBACK OnException(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
-        code != 0xC0000409 /* fail fast */)
-        return EXCEPTION_CONTINUE_SEARCH;
-    // Only faults with this add-on on the stack (frame 0 is this handler, so it's skipped):
-    // others, such as REFramework's handled ones at startup, aren't ours.
+    if (!IsFatalCode(code)) return EXCEPTION_CONTINUE_SEARCH;
     void* frames[32];
     const USHORT count = RtlCaptureStackBackTrace(0, 32, frames, nullptr);
-    bool ours = false;
+    bool ours = false;  // this add-on on the stack (frame 0 is this handler, so it's skipped)
     for (USHORT i = 1; i < count && !ours; ++i) {
         HMODULE m = nullptr;
         ours = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                   static_cast<LPCWSTR>(frames[i]), &m) && m == g_self;
     }
-    if (!ours) return EXCEPTION_CONTINUE_SEARCH;
-    const int n = ++g_faults;
-    if (n > 3) return EXCEPTION_CONTINUE_SEARCH;
-    void* at = e->ExceptionRecord->ExceptionAddress;
-    std::string where = ModuleOffset(at);
-    Log("EXCEPTION 0x%08lx at %s (thread %lu), info %llx %llx", code, where.c_str(), GetCurrentThreadId(),
-        static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[0]),
-        static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[1]));
-    for (USHORT i = 0; i < count; ++i) Log("  stack %2u: %s", i, ModuleOffset(frames[i]).c_str());
-    if (n == 1) {
-        if (HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll")) {
-            auto write = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(dbghelp, "MiniDumpWriteDump"));
-            HANDLE f = CreateFileW((g_exeDir + L"VillageDLSS-crash.dmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (write && f != INVALID_HANDLE_VALUE) {
-                DumpExceptionInfo info = {GetCurrentThreadId(), e, FALSE};
-                // MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo
-                write(GetCurrentProcess(), GetCurrentProcessId(), f, 0x40 | 0x1000, &info, nullptr, nullptr);
-                Log("wrote VillageDLSS-crash.dmp");
-            }
-            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-        }
+    if (ours) {
+        const int n = ++g_faults;
+        if (n > 3) return EXCEPTION_CONTINUE_SEARCH;
+        LogFault("EXCEPTION", e, frames, count);
+        if (n == 1) WriteDump(e);
+        return EXCEPTION_CONTINUE_SEARCH;
     }
+    // 2.0.2: faults elsewhere too (the game, its driver, other mods), each place once, with a short
+    // stack. Seen before any handler runs, so some are handled (REFramework's at startup): the
+    // last one before the log ends is the one that ended the game. The unhandled filter below
+    // confirms it and writes the dump.
+    static std::mutex m;
+    static std::vector<void*> seen;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        void* at = e->ExceptionRecord->ExceptionAddress;
+        if (seen.size() >= 24 || std::find(seen.begin(), seen.end(), at) != seen.end()) return EXCEPTION_CONTINUE_SEARCH;
+        seen.push_back(at);
+    }
+    LogFault("fault outside " RD_PRODUCT " (may be handled)", e, frames, count < 12 ? count : 12);
     return EXCEPTION_CONTINUE_SEARCH;
 }
+
+// Last chance: nothing handled it, the game is ending. Logs it, writes the dump, then hands it to
+// the filter that was there before (REFramework's or the game's crash reporter). Installed at
+// load and again when REFramework starts the plugin, since others may install their own later.
+LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
+
+LONG WINAPI OnUnhandled(EXCEPTION_POINTERS* e) {
+    void* frames[32];
+    const USHORT count = RtlCaptureStackBackTrace(0, 32, frames, nullptr);
+    LogFault("UNHANDLED (the game ends)", e, frames, count);
+    WriteDump(e);
+    return g_prevFilter ? g_prevFilter(e) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+}  // namespace
+
+void rd_InstallCrashFilter() {
+    LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(&OnUnhandled);
+    if (prev != &OnUnhandled) g_prevFilter = prev;
+}
+
+namespace {
 
 std::string Format(const char* fmt, ...) {
     char buf[1024];
@@ -984,7 +1035,7 @@ resource ViewResource(resource_view view) {
 
 }  // namespace rd
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     switch (reason) {
         case DLL_PROCESS_ATTACH:
             g_loadTick = GetTickCount64();
@@ -999,6 +1050,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             }
             rdx_InstallEarly(module);  // the game's D3D12 calls (REFramework loads us before it makes its device)
             g_veh = AddVectoredExceptionHandler(1, &OnException);
+            rd_InstallCrashFilter();
             LoadDumpList();
             reshade::get_config_value(nullptr, RD_PRODUCT, "CaptureHotkey", g_captureHotkey);
             descriptor_tracking::register_events();
@@ -1030,6 +1082,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             rd::UpscalerInit();
             break;
         case DLL_PROCESS_DETACH:
+            // A log that ends without this line (or an UNHANDLED one) means the process was killed
+            // outright: a fail-fast, the driver, or a crash reporter that terminated it.
+            Log("unloading (%s)", reserved ? "the game is exiting" : "plugin unloaded");
+            if (g_log) fflush(g_log);
             rd::UpscalerShutdown();
             if (g_veh) RemoveVectoredExceptionHandler(g_veh);
             descriptor_tracking::unregister_events();
