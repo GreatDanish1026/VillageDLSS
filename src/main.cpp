@@ -116,11 +116,16 @@ std::string ModuleOffset(const void* addr) {
 
 typedef BOOL(WINAPI* MiniDumpWriteDumpFn)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
 
+// MINIDUMP_EXCEPTION_INFORMATION, which dbghelp declares with 4-byte packing (before 2.0.2 this
+// was declared with default packing: the pointer sat at the wrong offset and every dump was empty).
+#pragma pack(push, 4)
 struct DumpExceptionInfo {
     DWORD ThreadId;
     EXCEPTION_POINTERS* ExceptionPointers;
     BOOL ClientPointers;
 };
+#pragma pack(pop)
+static_assert(sizeof(DumpExceptionInfo) == 16, "MINIDUMP_EXCEPTION_INFORMATION layout");
 
 #define RD_WIDE2(x) L##x
 #define RD_WIDE(x) RD_WIDE2(x)
@@ -151,18 +156,37 @@ std::atomic<bool> g_dumped{false};
 
 void WriteDump(EXCEPTION_POINTERS* e) {
     if (g_dumped.exchange(true)) return;
-    if (HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll")) {
-        auto write = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(dbghelp, "MiniDumpWriteDump"));
-        HANDLE f = CreateFileW((g_exeDir + RD_WIDE(RD_PRODUCT) L"-crash.dmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (write && f != INVALID_HANDLE_VALUE) {
-            DumpExceptionInfo info = {GetCurrentThreadId(), e, FALSE};
-            // MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo
-            write(GetCurrentProcess(), GetCurrentProcessId(), f, 0x40 | 0x1000, &info, nullptr, nullptr);
-            Log("wrote " RD_PRODUCT "-crash.dmp");
-        }
-        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    wchar_t sys[MAX_PATH] = {};
+    GetSystemDirectoryW(sys, MAX_PATH);  // Windows' dbghelp, not an older copy something else ships
+    HMODULE dbghelp = LoadLibraryW((std::wstring(sys) + L"\\dbghelp.dll").c_str());
+    if (!dbghelp) dbghelp = LoadLibraryW(L"dbghelp.dll");
+    auto write = dbghelp ? reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(dbghelp, "MiniDumpWriteDump")) : nullptr;
+    if (!write) {
+        Log("crash dump not written: dbghelp.dll unavailable");
+        return;
     }
+    const std::wstring path = g_exeDir + RD_WIDE(RD_PRODUCT) L"-crash.dmp";
+    DumpExceptionInfo info = {GetCurrentThreadId(), e, FALSE};
+    // MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo, then plain MiniDumpNormal.
+    for (const int flags : {0x40 | 0x1000, 0}) {
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) {
+            Log("crash dump not written: couldn't create the file (%lu)", GetLastError());
+            g_dumped = false;
+            return;
+        }
+        const BOOL ok = write(GetCurrentProcess(), GetCurrentProcessId(), f, flags, &info, nullptr, nullptr);
+        const DWORD err = ok ? 0 : GetLastError();
+        LARGE_INTEGER size = {};
+        GetFileSizeEx(f, &size);
+        CloseHandle(f);
+        if (ok && size.QuadPart > 0) {
+            Log("wrote " RD_PRODUCT "-crash.dmp (%lld KB)", size.QuadPart / 1024);
+            return;
+        }
+        Log("crash dump attempt failed (flags 0x%x, error 0x%08lx)", flags, err);
+    }
+    g_dumped = false;  // the last-chance filter may try again
 }
 
 LONG CALLBACK OnException(EXCEPTION_POINTERS* e) {
