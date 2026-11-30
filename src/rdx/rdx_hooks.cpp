@@ -1062,8 +1062,36 @@ HRESULT STDMETHODCALLTYPE HkSetColorSpace(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_
     return hr;
 }
 
+// Windows' own DXGI swapchain (no ReShade or Streamline wrapper around it): its method table is
+// shared by every DXGI swapchain in the process, and REFramework hooks it (Present through the
+// shared table, then a private copy of the table for the game's swapchain at its first Present),
+// as does Steam's overlay. Patching it as well made a loop of Present hooks: stack overflow in
+// gameoverlayrenderer64.dll right after the first frame (2.0.0-2.0.1 without ReShade and without
+// frame generation). So that swapchain is left alone and REFramework's plugin callbacks drive its
+// events instead: present from its Present hook (before the real one, as ReShade's), and on a
+// resize the swapchain is torn down at its device-reset callback (before ResizeBuffers) and set
+// up again at the next present.
+std::atomic<Swapchain*> g_refwSc{nullptr};
+std::atomic<bool> g_refwNeedsInit{true};
+
 void SwapchainGone(void*, void* ctx) {
-    if (Swapchain* w = static_cast<Swapchain*>(ctx)) Invoke<addon_event::destroy_swapchain>(static_cast<swapchain*>(w), false);
+    Swapchain* w = static_cast<Swapchain*>(ctx);
+    if (!w) return;
+    if (g_refwSc.load() == w) {
+        g_refwSc = nullptr;
+        if (g_refwNeedsInit.exchange(true)) return;  // never set up (or already torn down)
+    }
+    Invoke<addon_event::destroy_swapchain>(static_cast<swapchain*>(w), false);
+}
+
+bool IsWindowsDxgi(const void* p) {
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(p), &m) || !m)
+        return false;
+    wchar_t path[MAX_PATH] = {}, sys[MAX_PATH] = {};
+    GetModuleFileNameW(m, path, MAX_PATH);
+    GetSystemDirectoryW(sys, MAX_PATH);
+    return _wcsicmp(path, (std::wstring(sys) + L"\\dxgi.dll").c_str()) == 0;
 }
 
 void NewSwapchain(IUnknown* obj, IUnknown* queue, HWND wnd) {
@@ -1076,21 +1104,55 @@ void NewSwapchain(IUnknown* obj, IUnknown* queue, HWND wnd) {
     IUnknown* q = QueueOf(queue) ? queue : (g_firstDirectQueue ? reinterpret_cast<IUnknown*>(g_firstDirectQueue->d3d()) : queue);
     Swapchain* w = CreateSwapchainWrapper(sc, q, wnd);
     if (!w) return;
-    Patch(sc, {{kScPresent, P(&HkPresent)}, {kScResizeBuffers, P(&HkResize)}});
-    IDXGISwapChain3* sc3 = nullptr;
-    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
-        Patch(sc3, {{kScPresent1, P(&HkPresent1)}, {kScResizeBuffers1, P(&HkResize1)}, {kScSetColorSpace1, P(&HkSetColorSpace)}});
-        sc3->Release();
+    void** vt = *reinterpret_cast<void***>(sc);
+    const bool windows = IsWindowsDxgi(vt[0]);
+    if (!windows) {
+        Patch(sc, {{kScPresent, P(&HkPresent)}, {kScResizeBuffers, P(&HkResize)}});
+        IDXGISwapChain3* sc3 = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
+            Patch(sc3, {{kScPresent1, P(&HkPresent1)}, {kScResizeBuffers1, P(&HkResize1)}, {kScSetColorSpace1, P(&HkSetColorSpace)}});
+            sc3->Release();
+        }
     }
     OnDestroyedDxgi(sc, &SwapchainGone, w);
-    void** vt = *reinterpret_cast<void***>(sc);
     HMODULE m = nullptr;
     char name[MAX_PATH] = "?";
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(vt[0]), &m))
         GetModuleFileNameA(m, name, MAX_PATH);
-    Log("swapchain created (%s), queue %s", strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name, QueueOf(q) ? "known" : "unknown");
+    Log("swapchain created (%s), queue %s%s", strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name, QueueOf(q) ? "known" : "unknown",
+        windows ? "; Windows' own swapchain: not hooked, its events come from REFramework's present and device-reset callbacks" : "");
+    if (windows) {
+        g_refwSc = w;
+        g_refwNeedsInit = true;  // set up at REFramework's next present
+        return;
+    }
     Invoke<addon_event::init_swapchain>(static_cast<swapchain*>(w), false);
 }
+
+}  // namespace
+
+// REFramework's plugin callbacks (refplugin.cpp), for Windows' own swapchain (see g_refwSc).
+void RefwPresent() {
+    Swapchain* w = g_refwSc.load();
+    if (!w) return;
+    if (g_refwNeedsInit.exchange(false)) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8) Log("swapchain set up (from REFramework's present)");
+        Invoke<addon_event::init_swapchain>(static_cast<swapchain*>(w), true);
+    }
+    Invoke<addon_event::present>(static_cast<command_queue*>(w->queue()), static_cast<swapchain*>(w), static_cast<const rect*>(nullptr),
+                                 static_cast<const rect*>(nullptr), 0u, static_cast<const rect*>(nullptr));
+}
+
+void RefwDeviceReset() {
+    Swapchain* w = g_refwSc.load();
+    if (!w || g_refwNeedsInit.exchange(true)) return;  // not set up yet: nothing to tear down
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 8) Log("swapchain torn down for a resize (from REFramework's device reset)");
+    Invoke<addon_event::destroy_swapchain>(static_cast<swapchain*>(w), true);
+}
+
+namespace {
 
 HRESULT STDMETHODCALLTYPE HkCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out) {
     auto orig = O<decltype(&HkCreateSwapChain)>(f, kFactoryCreateSwapChain);
@@ -1411,3 +1473,9 @@ void Uninstall() {}
 // For main.cpp (which doesn't include rdx.hpp).
 reshade::api::device* rdx_GameDevice() { return rdx::GameDevice(); }
 void rdx_InstallEarly(HMODULE self) { rdx::InstallEarly(self); }
+void rdx_RefwPresent() { rdx::RefwPresent(); }          // refplugin.cpp: REFramework's present callback
+void rdx_RefwDeviceReset() { rdx::RefwDeviceReset(); }  // refplugin.cpp: REFramework's device-reset callback
+void rdx_RefwCallbacks(bool present, bool reset) {
+    rdx::Log("REFramework's present callback %s, device reset %s%s", present ? "registered" : "FAILED", reset ? "registered" : "FAILED",
+             rdx::g_refwSc.load() ? " (Windows' own swapchain: they drive its events)" : "");
+}

@@ -16,6 +16,10 @@
 void rdx_OnDrawUi(void* refwModule);
 void rd_LogPlugin(bool pre, bool post, bool ui, int apiMinor);
 void rd_InstallCrashFilter();  // main.cpp: again here, after REFramework and the game set up theirs
+// rdx_hooks.cpp: Windows' own swapchain gets its present/resize events from these (2.0.2).
+void rdx_RefwPresent();
+void rdx_RefwDeviceReset();
+void rdx_RefwCallbacks(bool present, bool reset);
 
 namespace {
 
@@ -31,12 +35,12 @@ using LogFn = void (*)(const char*, ...);
 struct PluginFunctions {
     void* on_lua_state_created;
     void* on_lua_state_destroyed;
-    void* on_present;
+    bool (*on_present)(void (*)());
     OnEntryFn on_pre_application_entry;
     OnEntryFn on_post_application_entry;
     void* lock_lua;
     void* unlock_lua;
-    void* on_device_reset;
+    bool (*on_device_reset)(void (*)());
     void* on_message;
     LogFn log_error;
     LogFn log_warn;
@@ -108,6 +112,9 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const Initia
                                    pre ? "ok" : "failed", post ? "ok" : "failed", ui ? "ok" : "unavailable",
                                    param->version ? param->version->major : 0, param->version ? param->version->minor : 0);
     rd_LogPlugin(pre, post, ui, param->version ? param->version->minor : -1);
+    const bool present = param->functions->on_present && param->functions->on_present(&rdx_RefwPresent);
+    const bool reset = param->functions->on_device_reset && param->functions->on_device_reset(&rdx_RefwDeviceReset);
+    rdx_RefwCallbacks(present, reset);
     rd_InstallCrashFilter();
     return pre;
 }
