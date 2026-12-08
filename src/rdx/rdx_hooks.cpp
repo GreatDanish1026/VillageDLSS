@@ -1259,7 +1259,10 @@ HRESULT WINAPI HkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFI
 using GetProcFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
 GetProcFn g_realGetProc = nullptr;
 
+void EnsureCreateDeviceHook();
+
 FARPROC WINAPI HkGetProcAddress(HMODULE m, LPCSTR name) {
+    if (reinterpret_cast<uintptr_t>(name) > 0xFFFF && !strcmp(name, "D3D12CreateDevice")) EnsureCreateDeviceHook();
     FARPROC p = g_realGetProc(m, name);
     if (reinterpret_cast<uintptr_t>(name) > 0xFFFF && !strncmp(name, "D3D12", 5)) {
         static std::atomic<int> n{0};
@@ -1282,11 +1285,13 @@ Factory1Fn g_realFactory1 = nullptr;
 Factory2Fn g_realFactory2 = nullptr;
 
 HRESULT WINAPI HkFactory1(REFIID riid, void** out) {
+    EnsureCreateDeviceHook();
     HookSystemFactory();
     return g_realFactory1(riid, out);
 }
 
 HRESULT WINAPI HkFactory2(UINT flags, REFIID riid, void** out) {
+    EnsureCreateDeviceHook();
     HookSystemFactory();
     return g_realFactory2(flags, riid, out);
 }
@@ -1320,10 +1325,13 @@ size_t CopyableLength(const uint8_t* p) {
 // (Village resolved D3D12CreateDevice before plugins load). If <fn> starts with another hook's
 // relative jump (ReShade's), that jump is pointed at <hook> instead and *orig is where it went;
 // else its first instructions move to a trampoline (*orig) that jumps back.
+uint8_t* g_lastStub = nullptr;  // InlineHook's jump target for the last function it hooked
+
 bool InlineHook(void* fn, void* hook, void** orig) {
     auto* p = static_cast<uint8_t*>(fn);
     uint8_t* stub = AllocNear(fn);
     if (!stub) return false;
+    g_lastStub = stub;
     // stub: jmp [rip+0] -> hook (the 5-byte jump at fn lands here); trampoline after it.
     const uint8_t abs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(stub, abs, 6);
@@ -1358,6 +1366,35 @@ bool InlineHook(void* fn, void* hook, void** orig) {
     VirtualProtect(p, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), p, 5);
     return true;
+}
+
+// D3D12CreateDevice's inline hook: the function and the stub its first jump must lead to.
+uint8_t* g_cdFn = nullptr;
+uint8_t* g_cdStub = nullptr;
+std::mutex g_cdMutex;
+
+// Another hooking library can overwrite our jump at D3D12CreateDevice when it hooks the function at
+// the same moment as us: it read the original first bytes just before we wrote ours, then wrote its
+// own jump over ours (ReShade, with REFramework v1.5.9.1 loading plugins while ReShade hooks the
+// newly loaded d3d12.dll). Its trampoline then runs the original code and the game's device never
+// reaches us. Checked when the game looks D3D12CreateDevice up or makes a DXGI factory (before
+// it creates its device); if our jump is gone, hooked again on top of the other hook (chained).
+void EnsureCreateDeviceHook() {
+    if (!g_cdFn || GameDevice()) return;
+    std::lock_guard<std::mutex> lock(g_cdMutex);
+    const uint8_t* p = g_cdFn;
+    if (p[0] == 0xE9 && p + 5 + *reinterpret_cast<const int32_t*>(p + 1) == g_cdStub) return;
+    const uint8_t was[3] = {p[0], p[1], p[2]};
+    void* real = nullptr;
+    if (InlineHook(g_cdFn, reinterpret_cast<void*>(&HkD3D12CreateDevice), &real)) {
+        g_realCreateDevice = reinterpret_cast<CreateDeviceFn>(real);
+        g_cdStub = g_lastStub;
+        Log("D3D12CreateDevice: our hook had been overwritten by another one (starts %02x %02x %02x): hooked again, chained to it",
+            was[0], was[1], was[2]);
+    } else {
+        Log("D3D12CreateDevice: our hook had been overwritten by another one (starts %02x %02x %02x) and couldn't be put back",
+            was[0], was[1], was[2]);
+    }
 }
 
 // Points <name> in a module's export table at <hook> (through a jump stub within 2 GB above the
@@ -1455,6 +1492,7 @@ void InstallEarly(HMODULE) {
         void* real = nullptr;
         if (fn && InlineHook(fn, reinterpret_cast<void*>(&HkD3D12CreateDevice), &real)) {
             g_realCreateDevice = reinterpret_cast<CreateDeviceFn>(real);
+            g_cdFn = static_cast<uint8_t*>(fn), g_cdStub = g_lastStub;
             how = first == 0xE9 ? "in its code (chained to another hook, ReShade's)" : "in its code";
         } else if (PatchExport(d3d12, "D3D12CreateDevice", reinterpret_cast<void*>(&HkD3D12CreateDevice), &real)) {
             g_realCreateDevice = reinterpret_cast<CreateDeviceFn>(real);

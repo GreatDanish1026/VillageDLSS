@@ -1,4 +1,4 @@
-# VillageDLSS 2.0.2
+# VillageDLSS 2.0.3
 
 REFramework plugin for **Resident Evil Village** (DirectX 12) that replaces the game's TAA
 with **NVIDIA DLSS** or **AMD FSR 3.1 / FSR 4**, and adds **DLSS or FSR frame generation** and
@@ -8,13 +8,26 @@ Quality to Performance, with the game's bloom, tonemapping (and RenoDX HDR) and 
 image.
 
 DLSS: NVIDIA RTX graphics card (frame generation: RTX 40/50). FSR 3.1: any DirectX 12 graphics
-card; FSR 4: Radeon cards that support it (AMD's runtime picks). Needs **REFramework** (plugin
-API 1.15 or later). **ReShade isn't needed any more** (2.0): VillageDLSS hooks the game's DirectX 12
+card; FSR 4: Radeon cards that support it (AMD's runtime picks). Needs **REFramework**, which comes with it (a nightly build: the stable
+release v1.5.9.1 crashes with frame generation). **ReShade isn't needed any more** (2.0): VillageDLSS hooks the game's DirectX 12
 calls itself. ReShade can stay installed for other add-ons such as RenoDX HDR, which still work
 with it.
 
 ## What's new in 2.0
 
+- **2.0.3**: works with REFramework's stable release v1.5.9.1 too, and REFramework now comes
+  with VillageDLSS.
+  - **REFramework included** (nightly build 01467, `dinput8.dll`): the stable release v1.5.9.1
+    crashes the game as soon as frame generation starts (its own overlay keeps room for only
+    three back buffers, frame generation's swapchain has six; fixed in REFramework's nightly
+    builds). If an older REFramework is installed later, VillageDLSS keeps frame generation off and
+    says why in its menu instead of crashing.
+  - **VillageDLSS's settings show in REFramework's menu with the stable release**: they were only shown
+    with REFramework's newer plugin API, though v1.5.9.1 has everything they need.
+  - **Stuck on "waiting for TAA" with ReShade installed**: when REFramework loaded VillageDLSS at the
+    same moment ReShade hooked DirectX 12, ReShade could overwrite VillageDLSS's hook and the game's
+    graphics device went unseen. VillageDLSS now checks its hook before the game creates the device
+    and hooks again on top of ReShade's.
 - **2.0.2**: crash fixes, tested in every combination of ReShade on/off, DLSS / Ray
   Reconstruction / DLSS frame generation and FSR / FSR frame generation, with resolution changes.
   - **Crash right after starting without ReShade and with frame generation off** (any graphics
@@ -103,11 +116,12 @@ copies 1.x's settings from `ReShade.ini`'s `[VillageDLSS]` section the first tim
 `VillageDLSS.addon64` and `reframework\plugins\VillageDLSS_Reflex.dll`). While `VillageDLSS.addon64`
 is still there, 2.0 stays off and says so in its menu section, so the two never run together.
 
-**With Fluffy Mod Manager**: put `VillageDLSS-2.0.2.zip` in Fluffy Mod Manager's `Games\RE8\Mods`
+**With Fluffy Mod Manager**: put `VillageDLSS-2.0.3.zip` in Fluffy Mod Manager's `Games\RE8\Mods`
 folder (or drag it onto the manager) and enable it. It installs into the game folder:
 
 - `reframework\plugins\VillageDLSS.dll` (the plugin: everything VillageDLSS does, including Reflex's
   lower-latency timing)
+- `dinput8.dll` (REFramework, nightly build 01467: see step 1 below)
 - `nvngx_dlss.dll` and `nvngx_dlssd.dll` (NVIDIA's DLSS and Ray Reconstruction runtimes, 310.9.16)
 - `streamline\` (NVIDIA's frame generation runtime, Streamline 2.14.16, with copies of
   `nvngx_dlss.dll` and `nvngx_dlssd.dll`)
@@ -121,8 +135,12 @@ folder (or drag it onto the manager) and enable it. It installs into the game fo
 
 Then:
 
-1. REFramework must be installed for `re8.exe` (its `dinput8.dll`; plugin API 1.15 or later, as
-   in current builds). VillageDLSS loads as its plugin.
+1. REFramework comes with VillageDLSS (`dinput8.dll` next to `re8.exe`, nightly build 01467; it
+   replaces a REFramework already installed there). VillageDLSS loads as its plugin. Any REFramework with
+   plugin API 1.10 or later runs VillageDLSS, but frame generation needs one built on 2025-03-08 or
+   later: the stable release v1.5.9.1 keeps room for only three back buffers while frame
+   generation's swapchain has six, so its own overlay crashes the game ("Fatal D3D error (7)").
+   With such a REFramework VillageDLSS keeps frame generation off and says why in its menu.
 2. In the game, keep Anti-Aliasing on TAA (DLSS/FSR replace that pass) and FidelityFX Super
    Resolution off.
 3. Open REFramework's menu (Insert), VillageDLSS: upscaling is on by default (DLSS on RTX cards, FSR

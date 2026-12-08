@@ -29,6 +29,8 @@
 #include <dxgi1_6.h>
 #include <intrin.h>
 
+#include <ctime>
+
 #include "common.hpp"
 
 #include <sl.h>
@@ -1911,9 +1913,44 @@ void OnExecute(command_queue*, command_list* cl) {
     }
 }
 
+// REFramework builds from before 2025-03-08 (the stable release v1.5.9.1 of 2025-03-05 and older) keep
+// render targets for only three back buffers and index them with the swapchain's current one; frame
+// generation's swapchain has six, so REFramework's own present hook reads past its array and the game
+// ends ("Fatal D3D error (7)"). Fixed in REFramework 63f3b85c / 7e3df90f (2025-03-06/07), in nightly
+// builds only. Such a build (link date before 2025-03-08 and its Dear ImGui older than 1.91, read from
+// its cimgui export) keeps frame generation off.
+bool g_refwOld = false;
+char g_refwDesc[96] = "";
+
+void CheckRefwForFrameGen() {
+    HMODULE m = GetModuleHandleW(L"dinput8.dll");
+    using GetVersionFn = const char* (*)();
+    auto getVersion = m ? reinterpret_cast<GetVersionFn>(GetProcAddress(m, "igGetVersion")) : nullptr;
+    if (!getVersion) return;  // not REFramework's dinput8.dll
+    auto* base = reinterpret_cast<const uint8_t*>(m);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const DWORD stamp = nt->FileHeader.TimeDateStamp;
+    const char* imgui = getVersion();
+    int major = 0, minor = 0;
+    if (imgui) sscanf_s(imgui, "%d.%d", &major, &minor);
+    const bool oldImgui = major == 1 && minor < 91;
+    const bool oldBuild = stamp != 0 && stamp < 0x67CB8780u;  // 2025-03-08 00:00 UTC
+    g_refwOld = oldImgui && oldBuild;
+    const time_t t = stamp;
+    tm utc = {};
+    char date[16] = "?";
+    if (stamp && !gmtime_s(&utc, &t)) strftime(date, sizeof(date), "%Y-%m-%d", &utc);
+    snprintf(g_refwDesc, sizeof(g_refwDesc), "built %s, Dear ImGui %s", date, imgui ? imgui : "?");
+    Log("REFramework: %s%s", g_refwDesc,
+        g_refwOld ? ": too old for frame generation (its present hook crashes with it; fixed in nightly builds), "
+                    "frame generation stays off"
+                  : "");
+}
+
 }  // namespace
 
 void RegisterFrameGen() {
+    CheckRefwForFrameGen();
     if (!reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_set.mode)) {
         bool old = false;  // 0.3.x: an on/off switch
         reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGeneration", old);
@@ -1930,7 +1967,7 @@ void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "ReflexAtInput", g_set.reflexAtInput);
     if (g_set.reflex < 0 || g_set.reflex > 1) g_set.reflex = 0;
     g_activeTech = g_set.tech;  // until the next launch
-    g_set.enabled = g_set.mode != kOff && kTsrMapped;  // needs the upscaler, which needs TSR mapped
+    g_set.enabled = g_set.mode != kOff && kTsrMapped && !g_refwOld;  // needs the upscaler, which needs TSR mapped
     if (g_set.enabled) Log("frame generation: %s, %s", kTechNames[g_activeTech], kModeNames[EffectiveMode(g_set.mode)]);
     reshade::register_event<reshade::addon_event::init_device>(&OnInitDevice);
     reshade::register_event<reshade::addon_event::destroy_device>(&OnDestroyDevice);
@@ -1968,10 +2005,18 @@ void DrawFrameGenSettings() {
     // 4x / Dynamic (FrameGenTech 0, FrameGenMode 1-4), FSR 2x (FrameGenTech 1, FrameGenMode 1).
     static const char* const kChoices[] = {"Off", "DLSS 2x", "DLSS 3x", "DLSS 4x", "DLSS Dynamic", "FSR 2x"};
     int choice = g_set.mode == kOff ? 0 : g_set.tech == kTechFsr ? 5 : g_set.mode;
-    ImGui::BeginDisabled(!kTsrMapped);
+    if (g_refwOld) choice = 0;
+    ImGui::BeginDisabled(!kTsrMapped || g_refwOld);
     ImGui::SetNextItemWidth(ControlWidth());
     const bool picked = ImGui::Combo("Frame generation##framegen", &choice, kChoices, 6);
     ImGui::EndDisabled();
+    if (g_refwOld) {
+        ImGui::TextColored(kWarn, "Frame generation needs a newer REFramework.");
+        ImGui::TextColored(kWarn, "The one installed (%s) is the stable release v1.5.9.1", g_refwDesc);
+        ImGui::TextColored(kWarn, "or older: with frame generation it crashes the game.");
+        ImGui::TextColored(kWarn, "Install the REFramework that comes with " RD_PRODUCT " (dinput8.dll)");
+        ImGui::TextColored(kWarn, "or a current nightly build, then restart the game.");
+    }
     if (picked) {
         if (choice == 5) g_set.tech = kTechFsr, g_set.mode = k2x;
         else if (choice > 0) g_set.tech = kTechDlss, g_set.mode = choice;
@@ -2047,6 +2092,8 @@ void DrawFrameGenAdvanced() {
 std::string FrameGenHeadline(bool* warn) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     *warn = false;
+    if (g_refwOld && g_set.mode != kOff)
+        return (*warn = true), "Frame generation: off, REFramework too old for it (see Settings)";
     if (!g_set.enabled) return "Frame generation: off";
     if (!g_ready) {
         *warn = true;

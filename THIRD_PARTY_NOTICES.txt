@@ -59,9 +59,12 @@ interface is kept (src/rdx/descriptor_tracking.hpp), served by src/rdx.
 ----------------------------------------------------------------------------
 REFramework (https://github.com/praydog/REFramework)
 ----------------------------------------------------------------------------
-Not included. VillageDLSS is a plugin for it: the plugin API structures it uses
-are declared in src/refplugin.cpp, and its settings are drawn with the Dear
-ImGui functions REFramework exports (cimgui).
+Included: dinput8.dll from REFramework nightly 01467 (revision
+2463061542085daa3f2e57ac501976818956da7a), MIT License, Copyright (c) 2019
+praydog (VillageDLSS-licenses/REFramework-LICENSE.txt). VillageDLSS is a plugin for
+it: the plugin API structures it uses are declared in src/refplugin.cpp, and
+its settings are drawn with the Dear ImGui functions REFramework exports
+(cimgui).
 
 ----------------------------------------------------------------------------
 NVIDIA DLSS SDK 310.9.16 (third_party/dlss)

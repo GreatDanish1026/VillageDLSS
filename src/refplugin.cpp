@@ -102,10 +102,11 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const Initia
     const bool pre = param->functions->on_pre_application_entry("UpdateHID", &BeforeUpdateHid);
     const bool post = param->functions->on_post_application_entry &&
                       param->functions->on_post_application_entry("UpdateHID", &AfterUpdateHid);
-    // 2.0: the settings overlay in REFramework's menu (plugin API 1.15+; older ones lack the field).
+    // 2.0: the settings overlay in REFramework's menu. on_imgui_draw_ui is in plugin API 1.10 and later
+    // (stable REFramework v1.5.9.1 reports 1.10, nightlies 1.16; 1.8 and older lack the field).
     bool ui = false;
     g_refw = param->reframework_module;
-    if (param->version && param->version->major == 1 && param->version->minor >= 15 && param->functions->on_imgui_draw_ui)
+    if (param->version && param->version->major == 1 && param->version->minor >= 10 && param->functions->on_imgui_draw_ui)
         ui = param->functions->on_imgui_draw_ui(&DrawUi);
     if (param->functions->log_info)
         param->functions->log_info("[" RD_PRODUCT "] input update callbacks: before %s, after %s; menu %s (plugin API %d.%d)",
