@@ -1,4 +1,4 @@
-// DLSS or AMD FSR 3.1 / FSR 4 in place of the game's TAA, and frame generation (docs/FINDINGS.md,
+﻿// DLSS or AMD FSR 3.1 / FSR 4 in place of the game's TAA, and frame generation (docs/FINDINGS.md,
 // docs/FRAMEGEN.md).
 //
 // Resident Evil Village (the first of these add-ons; RE2DLSS, RE3DLSS and VillageDLSS are forks).
@@ -121,6 +121,8 @@ constexpr uint32_t kSceneInfoSlots = 192;
 
 enum class Tech { Auto = 0, Dlss = 1, Fsr = 2 };
 
+constexpr bool kHasPathTracer = false;  // Village: see LoadSettings
+
 struct Settings {
     bool enabled = true;   // F9; remembered across launches (on for a new install)
     int upscaler = 0;      // Tech: Auto = DLSS where NGX runs (RTX), else FSR
@@ -135,7 +137,7 @@ struct Settings {
     // The engine's experimental pure path tracer (via.render.ExperimentalRayTrace, as REFramework's Ray
     // Tracing Tweaks), switched by VillageDLSS.lua (ini Lighting: 2 = path tracing, -1 = the game's own;
     // same keys as MiguelAlonso1's PR #8). ptQuality (ini PathTracingQuality): 0-3, see kPtQualityNames.
-    bool pathTracing = false;
+    bool pathTracing = false;  // always false where !kHasPathTracer
     int ptQuality = 2;
     bool effectMask = true;     // DLSS/FSR get the TAA's effect mask (games that have one)
     int mode = 0;          // DLSS mode setting the render scale through VillageDLSS.lua (0: the game's slider)
@@ -183,7 +185,9 @@ void LoadSettings() {
     {
         int lighting = -1;
         reshade::get_config_value(nullptr, RD_PRODUCT, "Lighting", lighting);
-        g_set.pathTracing = lighting == 2;
+        // Village's engine (like RE7's) has the path tracing setting but no path tracer: Pure Path Tracing only
+        // switched the game's ray tracing off (2.1.0 testing). Kept off, and not offered.
+        g_set.pathTracing = kHasPathTracer && lighting == 2;
         reshade::get_config_value(nullptr, RD_PRODUCT, "PathTracingQuality", g_set.ptQuality);
         if (g_set.ptQuality < 0 || g_set.ptQuality > 3) g_set.ptQuality = 2;
     }
@@ -3081,7 +3085,7 @@ void UpscalerOverlay() {
             const int now = RtResolutionNow();
             ImGui::TextDisabled("Reflections now: %s", now == 0 ? "full resolution" : now == 1 ? "half resolution" : "unknown (is REFramework running?)");
         }
-        if (ImGui::Checkbox("Path tracing (experimental)", &g_set.pathTracing)) {
+        if (kHasPathTracer && ImGui::Checkbox("Path tracing (experimental)", &g_set.pathTracing)) {
             changed = true;
             Log("Path tracing setting: %s", g_set.pathTracing ? "on" : "off");
             // Ray Reconstruction is what denoises it: on with DLSS.
@@ -3090,12 +3094,12 @@ void UpscalerOverlay() {
                 Log("Ray Reconstruction setting: on (for path tracing)");
             }
         }
-        Help("The engine's own experimental path tracer in place of the game's lighting: the whole scene's\n"
+        if (kHasPathTracer) Help("The engine's own experimental path tracer in place of the game's lighting: the whole scene's\n"
              "lighting, shadows and reflections ray traced, denoised by DLSS Ray Reconstruction (switched on\n"
              "with it while DLSS upscales). Very demanding. Keep the game's Ray Tracing option on, and turn\n"
              "REFramework's own Graphics > Ray Tracing Tweaks off (it would fight this setting).\n"
              "Needs REFramework (the bundled VillageDLSS.lua switches it).");
-        if (g_set.pathTracing) {
+        if (kHasPathTracer && g_set.pathTracing) {
             ImGui::SetNextItemWidth(ControlWidth());
             if (ImGui::Combo("Path tracing quality", &g_set.ptQuality, kPtQualityNames, 4)) {
                 changed = true;
