@@ -1004,8 +1004,35 @@ bool InD3D12(const void* p) {
     return _wcsicmp(name, L"D3D12Core.dll") == 0 || _wcsicmp(name, L"d3d12.dll") == 0;
 }
 
+// Whether [p, p + n) is committed readable memory (checked first, so a bad candidate raises no
+// exception: a caught one still reaches the crash logger and used up its quota).
+bool Readable(const void* p, size_t n) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    if (!(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                         PAGE_EXECUTE_WRITECOPY)))
+        return false;
+    return static_cast<const char*>(p) + n <= static_cast<const char*>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+// A vtable that is D3D12's: in D3D12's own module, or (Agility SDK 1.6xx runtimes keep a command
+// list's function table in heap memory with the object) a table whose QueryInterface is D3D12's.
+bool D3D12Vtable(void* vt) {
+    if (!vt) return false;
+    if (InD3D12(vt)) return true;
+    if (!Readable(vt, sizeof(void*))) return false;
+    void* qi = *static_cast<void**>(vt);
+    return qi && InD3D12(qi);
+}
+
 // Reads p[i] (an object field) and that pointer's vtable without crashing on a bad candidate.
 void* FieldVtable(void* const* p, int i, void** field) {
+    if (!Readable(p + i, sizeof(void*))) return nullptr;
+    void* f0 = p[i];
+    *field = f0;
+    if (reinterpret_cast<uintptr_t>(f0) < 0x10000 || (reinterpret_cast<uintptr_t>(f0) & 7) || !Readable(f0, sizeof(void*)))
+        return nullptr;
     __try {
         void* f = p[i];
         *field = f;
@@ -1018,22 +1045,47 @@ void* FieldVtable(void* const* p, int i, void** field) {
 
 }  // namespace
 
-bool rdx_IsD3D12Own(void* obj) { return obj && InD3D12(*static_cast<void**>(obj)); }
+const char* ModName(const void* p, char* out) {
+    HMODULE m = nullptr;
+    strcpy_s(out, MAX_PATH, "?");
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(p), &m) && m)
+        GetModuleFileNameA(m, out, MAX_PATH);
+    return out;
+}
+
+bool rdx_IsD3D12Own(void* obj) { return obj && D3D12Vtable(*static_cast<void**>(obj)); }
 
 void* rdx_Native(void* obj, REFIID iid) {
     if (!obj) return obj;
-    if (InD3D12(*static_cast<void**>(obj))) return obj;  // already D3D12's own
+    if (D3D12Vtable(*static_cast<void**>(obj))) return obj;  // already D3D12's own
     static std::atomic<int> logged{0};
     for (int i = 1; i < 48; ++i) {
         void* f = nullptr;
         void* vt = FieldVtable(static_cast<void* const*>(obj), i, &f);
-        if (!vt || !InD3D12(vt)) continue;
+        if (!vt || !D3D12Vtable(vt)) continue;
         IUnknown* q = nullptr;
         if (FAILED(static_cast<IUnknown*>(f)->QueryInterface(iid, reinterpret_cast<void**>(&q))) || !q) continue;
         q->Release();
         if (logged.fetch_add(1) < 4) rdx::Log("NGX gets D3D12's own object %p under the proxy %p (field %d)", static_cast<void*>(q), obj, i);
         return q;
     }
-    if (logged.fetch_add(1) < 4) rdx::Log("no D3D12 object found under %p: NGX gets it as it is", obj);
+    if (logged.fetch_add(1) < 4) {
+        char own[MAX_PATH];
+        rdx::Log("no D3D12 object found under %p (vtable in %s): NGX gets it as it is; its first fields:", obj,
+                 ModName(*static_cast<void**>(obj), own));
+        for (int i = 1; i < 12; ++i) {
+            void* f = nullptr;
+            void* vt = FieldVtable(static_cast<void* const*>(obj), i, &f);
+            char m[MAX_PATH] = "-";
+            if (vt) ModName(vt, m);
+            IUnknown* q = nullptr;
+            HRESULT hr = E_FAIL;
+            if (vt && D3D12Vtable(vt)) hr = static_cast<IUnknown*>(f)->QueryInterface(iid, reinterpret_cast<void**>(&q));
+            if (q) q->Release();
+            rdx::Log("  field %d: %p, vtable %p (%s)%s", i, f, vt, m,
+                     vt && D3D12Vtable(vt) ? (SUCCEEDED(hr) ? ", answers the interface" : ", doesn't answer the interface") : "");
+        }
+    }
     return obj;
 }

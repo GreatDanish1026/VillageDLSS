@@ -127,6 +127,11 @@ struct Settings {
     bool gameExposure = true;   // DLSS/FSR get the colour's real exposure (1.0) instead of guessing it
     float sharpness = 0;        // extra sharpening after DLSS/FSR (RCAS), 0 = off
     bool fullResReflections = false;  // REFramework script: ray traced reflections at full resolution
+    // The engine's experimental pure path tracer (via.render.ExperimentalRayTrace, as REFramework's Ray
+    // Tracing Tweaks), switched by VillageDLSS.lua (ini Lighting: 2 = path tracing, -1 = the game's own;
+    // same keys as MiguelAlonso1's PR #8). ptQuality (ini PathTracingQuality): 0-3, see kPtQualityNames.
+    bool pathTracing = false;
+    int ptQuality = 2;
     bool effectMask = true;     // DLSS/FSR get the TAA's effect mask (games that have one)
     int mode = 0;          // DLSS mode setting the render scale through VillageDLSS.lua (0: the game's slider)
     // DLSS Ray Reconstruction in place of Super Resolution while the game ray traces (ini
@@ -170,6 +175,13 @@ void LoadSettings() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "Sharpness", g_set.sharpness);
     if (!(g_set.sharpness >= 0 && g_set.sharpness <= 1)) g_set.sharpness = 0;
     reshade::get_config_value(nullptr, RD_PRODUCT, "FullResReflections", g_set.fullResReflections);
+    {
+        int lighting = -1;
+        reshade::get_config_value(nullptr, RD_PRODUCT, "Lighting", lighting);
+        g_set.pathTracing = lighting == 2;
+        reshade::get_config_value(nullptr, RD_PRODUCT, "PathTracingQuality", g_set.ptQuality);
+        if (g_set.ptQuality < 0 || g_set.ptQuality > 3) g_set.ptQuality = 2;
+    }
     reshade::get_config_value(nullptr, RD_PRODUCT, "EffectMask", g_set.effectMask);
     reshade::get_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     if (g_set.mode < 0 || g_set.mode >= kModeCount) g_set.mode = 0;
@@ -194,6 +206,8 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "GameExposure", g_set.gameExposure);
     reshade::set_config_value(nullptr, RD_PRODUCT, "Sharpness", g_set.sharpness);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FullResReflections", g_set.fullResReflections);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "Lighting", g_set.pathTracing ? 2 : -1);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "PathTracingQuality", g_set.ptQuality);
     reshade::set_config_value(nullptr, RD_PRODUCT, "EffectMask", g_set.effectMask);
     reshade::set_config_value(nullptr, RD_PRODUCT, "Mode", g_set.mode);
     reshade::set_config_value(nullptr, RD_PRODUCT, "RayReconstruction", g_set.rr);
@@ -905,10 +919,13 @@ std::mutex g_rtMutex;  // everything in this section
 struct RtState {
     uint64_t signalFrame = UINT64_MAX;  // g_frame when the signals below were seen
     resource signal[4] = {};            // shY, cocg, specular, VFX specular: what replaces the denoised ones
-    uint64_t upscaleFrame = UINT64_MAX;  // g_frame when rayTracingUpscale ran
+    uint64_t upscaleFrame = UINT64_MAX;  // g_frame when rayTracingUpscale ran (or the path tracer)
+    uint64_t gameRtFrame = UINT64_MAX;   // g_frame when the game's own rayTracingUpscale ran
+    uint64_t ptFrame = UINT64_MAX;       // g_frame when the path tracing pass ran
     resource base = {0}, normal = {0};   // its G-buffer
     uint64_t rrFrame = UINT64_MAX;       // g_frame when Ray Reconstruction last ran
     uint64_t rrFrames = 0, skipped = 0, copied = 0;
+    uint64_t lateFrames = 0;             // Ray Reconstruction frames whose ray tracing pass came before the last Present
     std::string error;                   // why Ray Reconstruction isn't running (overlay)
     std::map<uint64_t, resource_usage> states;  // last recorded state of the textures above
     std::map<std::pair<uint64_t, uint32_t>, resource_view> views;  // ours, by resource and kind/format
@@ -1045,6 +1062,40 @@ bool RtCopy(command_list* cl, resource src, resource dst) {
 
 // Every compute dispatch: notes the signals and the G-buffer, skips the game's denoise passes, and
 // copies the signals in before rayTracingUpscale. True: the dispatch is skipped.
+// The engine's path tracing (VillageDLSS's Path tracing setting, or REFramework's Graphics > Ray Tracing
+// Tweaks: Pure / Hybrid Path Tracing) replaces the ray tracing chain above with one inline ray query
+// compute pass at render size, one shader per bounce count and samples per pixel (no DXR): t0 depth,
+// t9 BaseColorMetallic (rgba8 sRGB), t10 NormalXNormalYRoughnessMisc (rgb10a2), u0 the scene colour
+// it writes (r11g11b10f), which the TAA then reads. Nothing denoises it. Recognised by those bindings
+// (each shader checked once), so every variant is found. (colardocookie, PR #6; MiguelAlonso1, PR #8)
+constexpr uint32_t kPtBase = 9, kPtNormal = 10;
+std::map<uint32_t, bool> g_ptShaders;  // shader id -> is a path tracing pass; g_rtMutex
+
+bool RtIsPathTracePass(device* dev, ListState& s, uint32_t id) {
+    const auto it = g_ptShaders.find(id);
+    if (it != g_ptShaders.end()) return it->second;
+    const resource out = ComputeView(dev, s.compute, 0, true);
+    if (!out.handle) return false;  // nothing bound: decide another time
+    const resource base = ComputeView(dev, s.compute, kPtBase, false), normal = ComputeView(dev, s.compute, kPtNormal, false);
+    bool pt = false;
+    if (base.handle && normal.handle) {
+        const resource_desc od = dev->get_resource_desc(out), bd = dev->get_resource_desc(base), nd = dev->get_resource_desc(normal);
+        const auto same = [&](const resource_desc& d) {
+            return d.type == resource_type::texture_2d && d.texture.width == od.texture.width && d.texture.height == od.texture.height;
+        };
+        const format bf = bd.texture.format, nf = nd.texture.format;
+        pt = od.type == resource_type::texture_2d && od.texture.format == format::r11g11b10_float && od.texture.width >= 640 &&
+             same(bd) && same(nd) &&
+             (bf == format::r8g8b8a8_unorm_srgb || bf == format::r8g8b8a8_unorm || bf == format::r8g8b8a8_typeless) &&
+             (nf == format::r10g10b10a2_unorm || nf == format::r10g10b10a2_typeless);
+        if (pt)
+            Log("path tracing pass cs%08x: %ux%u, G-buffer t%u/t%u: Ray Reconstruction can denoise it", id, od.texture.width,
+                od.texture.height, kPtBase, kPtNormal);
+    }
+    g_ptShaders[id] = pt;
+    return pt;
+}
+
 bool RtOnDispatch(command_list* cl, ListState& s, uint32_t id) {
     if (!g_set.rr || !g_set.enabled) return false;
     device* dev = cl->get_device();
@@ -1072,9 +1123,19 @@ bool RtOnDispatch(command_list* cl, ListState& s, uint32_t id) {
         case kRtSpatialVfx: if (!raw) note(3, ComputeView(dev, s.compute, 0, true)); break;
         default: break;
     }
+    // The path traced lighting is the scene colour the TAA reads: Ray Reconstruction denoises it there,
+    // with guides from the G-buffer the path tracer reads. Only while the game's own chain isn't
+    // running (Hybrid path tracing: that one hands over its G-buffer at rayTracingUpscale).
+    if (id != kRtUpscale && (g_rt.gameRtFrame == UINT64_MAX || g_rt.gameRtFrame + 2 < frame) &&
+        RtIsPathTracePass(dev, s, id)) {
+        g_rt.upscaleFrame = g_rt.ptFrame = frame;
+        g_rt.base = ComputeView(dev, s.compute, kPtBase, false);
+        g_rt.normal = ComputeView(dev, s.compute, kPtNormal, false);
+        return false;
+    }
     const bool skipping = RtSkipping(frame);
     if (id == kRtUpscale) {
-        g_rt.upscaleFrame = frame;
+        g_rt.upscaleFrame = g_rt.gameRtFrame = frame;
         g_rt.base = ComputeView(dev, s.compute, kUpBase, false);
         g_rt.normal = ComputeView(dev, s.compute, kUpNormal, false);
         if (skipping && g_rt.signalFrame == frame) {
@@ -2018,6 +2079,17 @@ bool OnTaa(command_list* cl, ListState& s) {
                 in.viewToClip = viewToClip;
             }
         }
+        if (g_set.rr) {  // the log says when and why Ray Reconstruction stops and starts (issue #4)
+            static std::string loggedWhy = "?";
+            const std::string why = in.rr ? std::string() : g_rt.error.empty() ? std::string("the guides weren't made") : g_rt.error;
+            if (why != loggedWhy) {
+                if (why.empty()) Log("Ray Reconstruction running");
+                else
+                    Log("Ray Reconstruction off: %s (ray tracing pass last seen %lld frame(s) ago)", why.c_str(),
+                        g_rt.upscaleFrame == UINT64_MAX ? -1ll : static_cast<long long>(g_frame - g_rt.upscaleFrame));
+                loggedWhy = why;
+            }
+        }
         ok = dlss::Evaluate(list, in, err);
         if (ok && sharpenDlss) Sharpen(cl, dev);
         if (ok && in.rr) {
@@ -2025,6 +2097,9 @@ bool OnTaa(command_list* cl, ListState& s) {
             g_rt.error.clear();
             g_rt.rrFrame = g_frame;
             if (!g_rt.rrFrames++) Log("DLSS Ray Reconstruction: first frame (%ux%u -> %ux%u)", renderW, renderH, outW, outH);
+            if (g_rt.rrFrames % 3600 == 0)
+                Log("DLSS Ray Reconstruction: %llu frames, %llu of them with the ray tracing pass before the last Present",
+                    static_cast<unsigned long long>(g_rt.rrFrames), static_cast<unsigned long long>(g_rt.lateFrames));
             if (g_set.guideView > 0) {
                 cl->bind_descriptor_tables(shader_stage::all_compute, s.compute.layout, 0, 0, nullptr);  // ReShade's heaps back
                 RtShowGuide(cl, g_x.res, g_set.guideView, renderW, renderH);
@@ -2533,7 +2608,10 @@ void WriteWantedScale() {
 }
 
 // The script's last report: the current scale, and whether it's recent (the script is running).
-bool ScriptStatus(float* scale) {
+// Also, when asked: whether the game's FidelityFX Super Resolution is on (1, 0; -1 unknown or an
+// older script) and on how many frames something else had set another scale, which the script
+// put back before rendering.
+bool ScriptStatus(float* scale, int* fidelityFx = nullptr, int* outside = nullptr) {
     const std::wstring path = DataDir() + L"VillageDLSS_status.txt";
     WIN32_FILE_ATTRIBUTE_DATA a;
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return false;
@@ -2545,11 +2623,44 @@ bool ScriptStatus(float* scale) {
     FILE* f = _wfopen(path.c_str(), L"r");
     if (!f) return false;
     float v = -1;
-    const int got = fscanf(f, "%f", &v);
+    int frame = 0, ffx = -1, out = 0;
+    const int got = fscanf(f, "%f %d %d %d", &v, &frame, &ffx, &out);
     fclose(f);
-    if (got != 1) return false;
+    if (got < 1) return false;
     *scale = v;
+    if (fidelityFx) *fidelityFx = got >= 3 ? ffx : -1;
+    if (outside) *outside = got >= 4 ? out : 0;
     return true;
+}
+
+// The game's FidelityFX Super Resolution sets the render size itself while it's on, so the Render
+// resolution setting does nothing then (issue #4). The script's last word on it: 1, 0, -1 unknown.
+std::atomic<int> g_fidelityFx{-1};
+
+// Every 2 s while a mode is set: the script's report into the log (FidelityFX switched on or off;
+// outside writes it held off, logged at 1, 2, 4, 8... of them).
+void CheckScriptStatus() {
+    static ULONGLONG last = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - last < 2000) return;
+    last = now;
+    float scale = 0;
+    int ffx = -1, outside = 0;
+    if (!ScriptStatus(&scale, &ffx, &outside)) return;
+    g_fidelityFx = ffx;
+    static int loggedFfx = 0, loggedOutside = 0;
+    if (ffx >= 0 && ffx != loggedFfx) {
+        Log("the game's FidelityFX Super Resolution is %s", ffx ? "on: it sets the render size itself, so the Render "
+                                                                "resolution setting does nothing (Options > Graphics)"
+                                                              : "off again");
+        loggedFfx = ffx;
+    }
+    if (outside < loggedOutside) loggedOutside = 0;  // the script restarted
+    if (outside > 0 && (loggedOutside == 0 || outside >= loggedOutside * 2)) {
+        Log("render scale: something else had set it on %d frame(s) so far; VillageDLSS.lua put %.2f back before rendering", outside,
+            scale);
+        loggedOutside = outside;
+    }
 }
 
 // Full-resolution ray traced reflections, set by the REFramework script (VillageDLSS.lua): the wanted
@@ -2567,6 +2678,51 @@ void WriteWantedRt() {
         written = want;
         Log("reflections for VillageDLSS.lua: %s", want == 0 ? "full resolution" : "the game's resolution");
     }
+}
+
+// Path tracing, set by VillageDLSS.lua: the wanted lighting (2 path tracing, -1 the game's own) in
+// reframework/data/VillageDLSS_lighting.txt, bounces and samples per pixel in VillageDLSS_pt.txt.
+const char* const kPtQualityNames[] = {"Fast (1 bounce, 1 sample)", "Balanced (2 bounces, 1 sample)",
+                                       "High (2 bounces, 2 samples)", "Ultra (3 bounces, 2 samples)"};
+constexpr int kPtBounce[] = {1, 2, 2, 3}, kPtSpp[] = {1, 1, 2, 2};
+
+void WriteWantedLighting() {
+    static int written = -2, writtenQ = -1;
+    const int want = g_set.pathTracing ? 2 : -1, q = g_set.ptQuality;
+    if (want == written && q == writtenQ) return;
+    const std::wstring fw = ExeDir() + L"reframework";
+    if (GetFileAttributesW(fw.c_str()) == INVALID_FILE_ATTRIBUTES) return;  // no REFramework
+    CreateDirectoryW((fw + L"\\data").c_str(), nullptr);
+    if (FILE* f = _wfopen((fw + L"\\data\\VillageDLSS_pt.txt").c_str(), L"w")) {
+        fprintf(f, "%d %d\n", kPtBounce[q], kPtSpp[q]);
+        fclose(f);
+    }
+    if (FILE* f = _wfopen((fw + L"\\data\\VillageDLSS_lighting.txt").c_str(), L"w")) {
+        fprintf(f, "%d\n", want);
+        fclose(f);
+        Log("lighting for VillageDLSS.lua: %s", want == 2 ? kPtQualityNames[q] : "the game's own");
+        written = want, writtenQ = q;
+    }
+}
+
+// The script's last report on path tracing ("mode=2 rt=... spp=... bounce=..."), "" if none recent.
+std::string LightingStatus() {
+    const std::wstring path = ExeDir() + L"reframework\\data\\VillageDLSS_lighting_status.txt";
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return "";
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    const uint64_t t = (uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+    const uint64_t n = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    if (n > t && n - t > 50000000ull) return "";  // older than 5 s: the script isn't running
+    char line[256] = {};
+    if (FILE* f = _wfopen(path.c_str(), L"r")) {
+        if (!fgets(line, sizeof(line), f)) line[0] = 0;
+        fclose(f);
+    }
+    std::string r = line;
+    while (!r.empty() && (r.back() == '\n' || r.back() == '\r' || r.back() == ' ')) r.pop_back();
+    return r;
 }
 
 // The script's report: the reflections' resolution now (0 full, 1 half), or -1 if unknown.
@@ -2647,6 +2803,7 @@ bool UpscalerOnDraw(command_list* cl, uint32_t vertices, uint32_t instances) {
 void UpscalerPresent(swapchain* sc) {
     UpdateMipBias(sc->get_device());
     WriteWantedRt();
+    WriteWantedLighting();
     dlss::EndFrame();
     fsr::EndFrame();
     if (g_frame % 600 == 599) {
@@ -2684,6 +2841,7 @@ void UpscalerPresent(swapchain* sc) {
     g_keyWasDown = down;
     g_wasEnabled = g_set.enabled;
     WriteWantedScale();
+    if (WantedScale() > 0) CheckScriptStatus();
     if (!g_samplerStatsLogged && g_frame > 600) {
         g_samplerStatsLogged = true;
         Log("samplers: %u material ones biased by %.2f, %u others", g_samplersBiased.load(), g_mipBias.load(), g_samplersOther.load());
@@ -2790,6 +2948,9 @@ void UpscalerOverlay() {
                                 g_set.mode > 0 && g_set.enabled ? "" : " (the game's slider)");
         else if (g_set.mode > 0)
             ImGui::TextColored(kWarn, "VillageDLSS.lua isn't running: is REFramework installed?");
+        if (g_set.mode > 0 && g_set.enabled && g_fidelityFx.load() == 1)
+            ImGui::TextColored(kWarn, "The game's FidelityFX Super Resolution is on and sets the render size itself:\n"
+                                      "turn it off in Options > Graphics for this setting to work.");
         {
             ImGui::BeginDisabled(ResolvedTech() == Tech::Fsr);
             int model = ModelIndex(g_set.preset);
@@ -2855,6 +3016,44 @@ void UpscalerOverlay() {
             const int now = RtResolutionNow();
             ImGui::TextDisabled("Reflections now: %s", now == 0 ? "full resolution" : now == 1 ? "half resolution" : "unknown (is REFramework running?)");
         }
+        if (ImGui::Checkbox("Path tracing (experimental)", &g_set.pathTracing)) {
+            changed = true;
+            Log("Path tracing setting: %s", g_set.pathTracing ? "on" : "off");
+            // Ray Reconstruction is what denoises it: on with DLSS.
+            if (g_set.pathTracing && ResolvedTech() == Tech::Dlss && !g_set.rr) {
+                g_set.rr = true;
+                Log("Ray Reconstruction setting: on (for path tracing)");
+            }
+        }
+        Help("The engine's own experimental path tracer in place of the game's lighting: the whole scene's\n"
+             "lighting, shadows and reflections ray traced, denoised by DLSS Ray Reconstruction (switched on\n"
+             "with it while DLSS upscales). Very demanding. Keep the game's Ray Tracing option on, and turn\n"
+             "REFramework's own Graphics > Ray Tracing Tweaks off (it would fight this setting).\n"
+             "Needs REFramework (the bundled VillageDLSS.lua switches it).");
+        if (g_set.pathTracing) {
+            ImGui::SetNextItemWidth(ControlWidth());
+            if (ImGui::Combo("Path tracing quality", &g_set.ptQuality, kPtQualityNames, 4)) {
+                changed = true;
+                Log("Path tracing quality setting: %s", kPtQualityNames[g_set.ptQuality]);
+            }
+            Help("Light bounces and samples per pixel. More bounces: more light carried between surfaces\n"
+                 "(bounce light, reflections of lit things); more samples: less noise. Each step costs GPU time.");
+            uint64_t pt, frame;
+            {
+                std::lock_guard<std::mutex> lock(g_rtMutex);
+                pt = g_rt.ptFrame;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_resMutex);
+                frame = g_frame;
+            }
+            const std::string st = LightingStatus();
+            if (st.empty()) ImGui::TextColored(kWarn, "Waiting for VillageDLSS.lua: is REFramework running?");
+            else if (st.rfind("error", 0) == 0) ImGui::TextColored(kWarn, "VillageDLSS.lua: %s", st.c_str());
+            else if (pt != UINT64_MAX && pt + 30 >= frame) ImGui::TextDisabled("Path tracing running");
+            else ImGui::TextColored(kWarn, "Path tracing not seen yet (in a menu? is the game's Ray Tracing option on?)");
+            if (ResolvedTech() == Tech::Fsr) ImGui::TextColored(kWarn, "FSR has no ray reconstruction: path tracing stays noisy.");
+        }
         DrawFrameGenSettings();
         ImGui::EndTabItem();
     }
@@ -2871,10 +3070,10 @@ void UpscalerOverlay() {
         if (g_set.enabled && !err.empty()) ImGui::TextColored(kWarn, "Last problem: %s", err.c_str());
         if (g_set.rr) {
             std::lock_guard<std::mutex> lock(g_rtMutex);
-            ImGui::TextDisabled("Ray Reconstruction frames %llu; game's ray tracing denoise passes skipped %llu, "
-                                "signals handed over %llu times",
-                                static_cast<unsigned long long>(g_rt.rrFrames), static_cast<unsigned long long>(g_rt.skipped),
-                                static_cast<unsigned long long>(g_rt.copied));
+            ImGui::TextDisabled("Ray Reconstruction frames %llu (%llu with the ray tracing pass a frame behind); game's ray "
+                                "tracing denoise passes skipped %llu, signals handed over %llu times",
+                                static_cast<unsigned long long>(g_rt.rrFrames), static_cast<unsigned long long>(g_rt.lateFrames),
+                                static_cast<unsigned long long>(g_rt.skipped), static_cast<unsigned long long>(g_rt.copied));
         }
         DrawFrameGenStatus();
         ImGui::EndTabItem();
