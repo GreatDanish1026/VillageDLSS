@@ -1,4 +1,4 @@
-﻿// DLSS or AMD FSR 3.1 / FSR 4 in place of the game's TAA, and frame generation (docs/FINDINGS.md,
+// DLSS or AMD FSR 3.1 / FSR 4 in place of the game's TAA, and frame generation (docs/FINDINGS.md,
 // docs/FRAMEGEN.md).
 //
 // Resident Evil Village (the first of these add-ons; RE2DLSS, RE3DLSS and VillageDLSS are forks).

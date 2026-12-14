@@ -1,4 +1,4 @@
-# VillageDLSS 2.0.3
+# VillageDLSS 2.1.0
 
 REFramework plugin for **Resident Evil Village** (DirectX 12) that replaces the game's TAA
 with **NVIDIA DLSS** or **AMD FSR 3.1 / FSR 4**, and adds **DLSS or FSR frame generation** and
@@ -15,6 +15,8 @@ with it.
 
 ## What's new in 2.0
 
+- **2.1.0**: the render resolution no longer flips back and forth when something else changes the game's render scale (thanks colardocookie); Ray Reconstruction logs when and why it stops. (RE2DLSS, RE3DLSS and RE4DLSS 2.1 add path tracing; Village's engine
+  doesn't have the path tracer, so VillageDLSS doesn't offer it.)
 - **2.0.3**: works with REFramework's stable release v1.5.9.1 too, and REFramework now comes
   with VillageDLSS.
   - **REFramework included** (nightly build 01467, `dinput8.dll`): the stable release v1.5.9.1
@@ -116,7 +118,7 @@ copies 1.x's settings from `ReShade.ini`'s `[VillageDLSS]` section the first tim
 `VillageDLSS.addon64` and `reframework\plugins\VillageDLSS_Reflex.dll`). While `VillageDLSS.addon64`
 is still there, 2.0 stays off and says so in its menu section, so the two never run together.
 
-**With Fluffy Mod Manager**: put `VillageDLSS-2.0.3.zip` in Fluffy Mod Manager's `Games\RE8\Mods`
+**With Fluffy Mod Manager**: put `VillageDLSS-2.1.0.zip` in Fluffy Mod Manager's `Games\RE8\Mods`
 folder (or drag it onto the manager) and enable it. It installs into the game folder:
 
 - `reframework\plugins\VillageDLSS.dll` (the plugin: everything VillageDLSS does, including Reflex's
