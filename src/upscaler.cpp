@@ -74,6 +74,11 @@
 
 using namespace reshade::api;
 
+namespace rdx {
+bool ResourceDesc(ID3D12Resource* r, reshade::api::resource_desc* out);  // tracked, alive resources only
+bool IsDead(ID3D12Resource* r);                                          // tracked once, since destroyed
+}
+
 namespace rd {
 namespace {
 
@@ -1066,31 +1071,91 @@ bool RtCopy(command_list* cl, resource src, resource dst) {
 // Tweaks: Pure / Hybrid Path Tracing) replaces the ray tracing chain above with one inline ray query
 // compute pass at render size, one shader per bounce count and samples per pixel (no DXR): t0 depth,
 // t9 BaseColorMetallic (rgba8 sRGB), t10 NormalXNormalYRoughnessMisc (rgb10a2), u0 the scene colour
-// it writes (r11g11b10f), which the TAA then reads. Nothing denoises it. Recognised by those bindings
+// it writes (r11g11b10f; rgba16f in RE3 with the game's HDR on), which the TAA then reads. Nothing denoises it. Recognised by those bindings
 // (each shader checked once), so every variant is found. (colardocookie, PR #6; MiguelAlonso1, PR #8)
 constexpr uint32_t kPtBase = 9, kPtNormal = 10;
 std::map<uint32_t, bool> g_ptShaders;  // shader id -> is a path tracing pass; g_rtMutex
 
+// The description of a resource bound to a pass, only when it's alive: a table can still point at
+// a texture the game freed (unused registers of a shader that doesn't read them), and asking D3D12
+// about that one crashed (RE3DLSS 2.1.0 testing). The path tracing check below looks at every
+// compute pass, so it must use this.
+// Readable memory holding something whose first entry points into a loaded module (an object's
+// function table): a freed D3D12 object fails this once its memory is reused or released.
+bool LooksLikeObject(const void* p) {
+    const auto readable = [](const void* a) {
+        MEMORY_BASIC_INFORMATION m;
+        return a && VirtualQuery(a, &m, sizeof(m)) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+               reinterpret_cast<const char*>(a) + sizeof(void*) <= reinterpret_cast<const char*>(m.BaseAddress) + m.RegionSize;
+    };
+    if (!readable(p)) return false;
+    const void* vt = *static_cast<const void* const*>(p);
+    if (!readable(vt)) return false;
+    const void* fn = *static_cast<const void* const*>(vt);
+    MEMORY_BASIC_INFORMATION m;
+    return fn && VirtualQuery(fn, &m, sizeof(m)) && m.Type == MEM_IMAGE && m.State == MEM_COMMIT;
+}
+
+bool LiveDesc(device* dev, resource r, resource_desc* d) {
+    if (!r.handle) return false;
+    ID3D12Resource* res = reinterpret_cast<ID3D12Resource*>(r.handle);
+    if (rdx::ResourceDesc(res, d)) return true;  // tracked and alive
+    if (rdx::IsDead(res) || !LooksLikeObject(res)) return false;
+    *d = dev->get_resource_desc(r);  // not tracked (made before the hooks, or elsewhere): D3D12 knows
+    return true;
+}
+
 bool RtIsPathTracePass(device* dev, ListState& s, uint32_t id) {
     const auto it = g_ptShaders.find(id);
     if (it != g_ptShaders.end()) return it->second;
+    resource_desc od;
     const resource out = ComputeView(dev, s.compute, 0, true);
-    if (!out.handle) return false;  // nothing bound: decide another time
-    const resource base = ComputeView(dev, s.compute, kPtBase, false), normal = ComputeView(dev, s.compute, kPtNormal, false);
+    if (!LiveDesc(dev, out, &od)) {
+        // While path tracing is chosen: each compute pass without a readable u0, once (first 60), to
+        // find a game's path tracer that binds its output another way.
+        static std::map<uint32_t, bool> told;
+        if (g_set.pathTracing && told.size() < 60 && told.emplace(id, true).second)
+            Log("compute cs%08x: no u0 in a descriptor table (%s)", id, out.handle ? "not a live resource" : "none bound");
+        return false;  // decide another time
+    }
+    if (g_set.pathTracing) {  // and every pass with one, once (first 60)
+        static std::map<uint32_t, bool> told;
+        if (told.size() < 60 && told.emplace(id, true).second)
+            Log("compute cs%08x: u0 %ux%u format %u", id, od.texture.width, od.texture.height, static_cast<unsigned>(od.texture.format));
+    }
+    if (od.type != resource_type::texture_2d || od.texture.format != format::r11g11b10_float && od.texture.format != format::r16g16b16a16_float || od.texture.width < 640) {
+        g_ptShaders[id] = false;
+        return false;
+    }
+    const auto same = [&](const resource_desc& d) {
+        return d.type == resource_type::texture_2d && d.texture.width == od.texture.width && d.texture.height == od.texture.height;
+    };
+    resource_desc bd, nd;
     bool pt = false;
-    if (base.handle && normal.handle) {
-        const resource_desc od = dev->get_resource_desc(out), bd = dev->get_resource_desc(base), nd = dev->get_resource_desc(normal);
-        const auto same = [&](const resource_desc& d) {
-            return d.type == resource_type::texture_2d && d.texture.width == od.texture.width && d.texture.height == od.texture.height;
-        };
+    if (LiveDesc(dev, ComputeView(dev, s.compute, kPtBase, false), &bd) && LiveDesc(dev, ComputeView(dev, s.compute, kPtNormal, false), &nd)) {
         const format bf = bd.texture.format, nf = nd.texture.format;
-        pt = od.type == resource_type::texture_2d && od.texture.format == format::r11g11b10_float && od.texture.width >= 640 &&
-             same(bd) && same(nd) &&
-             (bf == format::r8g8b8a8_unorm_srgb || bf == format::r8g8b8a8_unorm || bf == format::r8g8b8a8_typeless) &&
+        pt = same(bd) && same(nd) && (bf == format::r8g8b8a8_unorm_srgb || bf == format::r8g8b8a8_unorm || bf == format::r8g8b8a8_typeless) &&
              (nf == format::r10g10b10a2_unorm || nf == format::r10g10b10a2_typeless);
-        if (pt)
-            Log("path tracing pass cs%08x: %ux%u, G-buffer t%u/t%u: Ray Reconstruction can denoise it", id, od.texture.width,
-                od.texture.height, kPtBase, kPtNormal);
+    }
+    if (pt) {
+        Log("path tracing pass cs%08x: %ux%u, G-buffer t%u/t%u: Ray Reconstruction can denoise it", id, od.texture.width,
+            od.texture.height, kPtBase, kPtNormal);
+    } else {
+        // Another pass writing a scene-sized colour texture: what it reads, for when a game's path
+        // tracer binds its G-buffer elsewhere (first 24 such passes).
+        static int logged = 0;
+        if (logged++ < 24) {
+            std::string reads;
+            for (uint32_t reg = 0; reg < 16; ++reg) {
+                resource_desc d;
+                if (!LiveDesc(dev, ComputeView(dev, s.compute, reg, false), &d)) continue;
+                char b[64];
+                snprintf(b, sizeof(b), " t%u:%ux%u/%u", reg, d.texture.width, d.texture.height, static_cast<unsigned>(d.texture.format));
+                reads += b;
+            }
+            Log("compute cs%08x writes a scene-sized colour %ux%u (not the path tracer): reads%s", id, od.texture.width, od.texture.height,
+                reads.empty() ? " nothing" : reads.c_str());
+        }
     }
     g_ptShaders[id] = pt;
     return pt;
