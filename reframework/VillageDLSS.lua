@@ -167,8 +167,37 @@ local function lt_renderer_shadows(set)  -- static Renderer.DynamicShadowEnable
     return g:call(nil)
 end
 
+-- While path tracing: held every frame just before the game renders, as the render scale is. A game
+-- that sets its ray tracing mode or shadow maps back (RE4) otherwise got them back for up to 30
+-- frames at a time: the lighting flickered between path traced and not. Counted for the status.
+local lt_hold = false
+local lt_fights = { mode = 0, enabled = 0, shadows = 0 }
+local function lt_hold_frame()
+    if not lt_hold or lt_pure == nil then return end
+    pcall(function()
+        local c = rt_component()
+        if not c then return end
+        if c:call("get_RaytracingMode") ~= lt_pure then
+            lt_fights.mode = lt_fights.mode + 1
+            c:call("set_RaytracingMode", lt_pure)
+            lt_applied = nil  -- bounces and samples again at the next tick
+        end
+        local _, en = lt_call_if(c, "get_Enabled")
+        if en == false then
+            lt_fights.enabled = lt_fights.enabled + 1
+            lt_call_if(c, "set_Enabled", true)
+        end
+        if lt_renderer_shadows(nil) then
+            lt_fights.shadows = lt_fights.shadows + 1
+            lt_renderer_shadows(false)
+        end
+    end)
+end
+local lt_held_before_rendering = pcall(re.on_pre_application_entry, "BeginRendering", lt_hold_frame)
+
 re.on_frame(function()
     lt_frame = lt_frame + 1
+    if not lt_held_before_rendering then lt_hold_frame() end
     if lt_frame % 30 ~= 7 then return end
     local ok, err = pcall(function()
         local lt_txt = fs.read("VillageDLSS_lighting.txt")
@@ -190,6 +219,7 @@ re.on_frame(function()
         local addr = c:get_address()
         if addr ~= lt_addr then lt_addr, lt_applied = addr, nil end  -- new camera / component: apply again
 
+        lt_hold = want == 2
         if want == 2 then
             local pt_txt = fs.read("VillageDLSS_pt.txt")
             if pt_txt == "" then return end  -- being rewritten: next tick
@@ -220,9 +250,9 @@ re.on_frame(function()
         end
 
         local _, en = lt_call_if(c, "get_Enabled")
-        fs.write("VillageDLSS_lighting_status.txt", string.format("mode=%d rt=%s spp=%s bounce=%s shadows=%s enabled=%s %d",
+        fs.write("VillageDLSS_lighting_status.txt", string.format("mode=%d rt=%s spp=%s bounce=%s shadows=%s enabled=%s %d held back: mode %d enabled %d shadows %d",
             want, tostring(c:call("get_RaytracingMode")), tostring(lt_spp), tostring(lt_bounce),
-            tostring(lt_renderer_shadows(nil)), tostring(en), lt_frame))
+            tostring(lt_renderer_shadows(nil)), tostring(en), lt_frame, lt_fights.mode, lt_fights.enabled, lt_fights.shadows))
     end)
     if not ok then fs.write("VillageDLSS_lighting_status.txt", "error " .. tostring(err)) end
 end)
