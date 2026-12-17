@@ -166,8 +166,12 @@ struct Mode {
 };
 const Mode kModes[] = {{"Game's Image Quality slider", 0},  {"Native (100%): DLAA / FSR native AA", 1.0f},
                        {"Quality (67%)", 0.667f},          {"Balanced (58%)", 0.58f},
-                       {"Performance (50%)", 0.5f},        {"Ultra Performance (33%)", 0.333f}};
+                       {"Performance (50%)", 0.5f},        {"Ultra Performance (33%)", 0.333f},
+                       {"Ultra Quality (77%)", 0.77f}};
 constexpr int kModeCount = sizeof(kModes) / sizeof(kModes[0]);
+// Menu order: Ultra Quality (added in 2.2, last in kModes so saved Mode values keep their meaning)
+// is listed right after Native.
+constexpr int kModeOrder[kModeCount] = {0, 1, 6, 2, 3, 4, 5};
 
 void LoadSettings() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "Enabled", g_set.enabled);
@@ -3005,9 +3009,16 @@ void UpscalerOverlay() {
              "FSR 3.1 / FSR 4: AMD's upscaler, any DirectX 12 card; AMD's runtime picks FSR 4 on Radeon cards that "
              "support it.\n\nSwitches right away.");
         const char* names[kModeCount];
-        for (int i = 0; i < kModeCount; ++i) names[i] = kModes[i].name;
+        int shown = 0;
+        for (int i = 0; i < kModeCount; ++i) {
+            names[i] = kModes[kModeOrder[i]].name;
+            if (kModeOrder[i] == g_set.mode) shown = i;
+        }
         ImGui::SetNextItemWidth(ControlWidth());
-        changed |= ImGui::Combo("Render resolution", &g_set.mode, names, kModeCount);
+        if (ImGui::Combo("Render resolution", &shown, names, kModeCount)) {
+            g_set.mode = kModeOrder[shown];
+            changed = true;
+        }
         Help("Sets the game's render scale (its Image Quality setting) while upscaling is on, and keeps it there. "
              "Needs REFramework (the bundled VillageDLSS.lua sets it). \"Game's Image Quality slider\" leaves it to the "
              "game's menu.");
