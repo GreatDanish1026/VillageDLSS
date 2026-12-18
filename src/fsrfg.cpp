@@ -623,14 +623,20 @@ bool Running() {
     return g_fgCtx && g_enabled;
 }
 
+// Status() and Version() are read by the overlay, which must never wait for g_mutex (held while FSR's
+// configure waits for its presenter thread: framegen.cpp's FrameGenHeadline): the last value instead.
 std::string Status() {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    return g_status;
+    static std::string last = "busy";
+    std::unique_lock<std::recursive_mutex> lock(g_mutex, std::try_to_lock);
+    if (lock.owns_lock()) last = g_status;
+    return last;
 }
 
 std::string Version() {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    return g_version.empty() ? "FSR frame generation" : g_version;
+    static std::string last = "FSR frame generation";
+    std::unique_lock<std::recursive_mutex> lock(g_mutex, std::try_to_lock);
+    if (lock.owns_lock()) last = g_version.empty() ? "FSR frame generation" : g_version;
+    return last;
 }
 
 }  // namespace fsrfg

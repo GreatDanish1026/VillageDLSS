@@ -2047,8 +2047,7 @@ void DrawFrameGenSettings() {
          "GPU, for lower latency.\n\nOn + Boost: also keeps the GPU's clocks up, which can lower latency a little "
          "more when the CPU is the limit, at some extra power. Switches right away.");
 
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (std::unique_lock<std::recursive_mutex> lock(g_mutex, std::try_to_lock); lock.owns_lock()) {  // never waits (FrameGenHeadline)
         if (g_set.enabled && !g_ready && !g_initTried && !g_factoryHooked)
             ImGui::TextColored(kWarn, "Restart the game to start frame generation.");
         else if (g_set.enabled && g_set.tech != g_activeTech)
@@ -2089,8 +2088,23 @@ void DrawFrameGenAdvanced() {
          "the finished frame by about 14 ms. Off: the wait on the render thread, as in earlier versions. Switches right away.");
 }
 
+std::string FrameGenHeadlineLocked(bool* warn);  // below
+
+// The overlay never waits for g_mutex: REFramework draws it holding its own lock, and the present
+// path holds g_mutex while FSR frame generation waits for its presenter thread, whose present goes
+// through REFramework's hook and waits for that lock (deadlock: RE4, Radeon, FSR frame generation,
+// frozen in cutscenes). While g_mutex is busy the last headline is shown.
 std::string FrameGenHeadline(bool* warn) {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    static std::string lastText = "Frame generation";
+    static bool lastWarn = false;
+    std::unique_lock<std::recursive_mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return (*warn = lastWarn), lastText;
+    lastText = FrameGenHeadlineLocked(warn);
+    lastWarn = *warn;
+    return lastText;
+}
+
+std::string FrameGenHeadlineLocked(bool* warn) {
     *warn = false;
     if (g_refwOld && g_set.mode != kOff)
         return (*warn = true), "Frame generation: off, REFramework too old for it (see Settings)";
@@ -2112,7 +2126,11 @@ std::string FrameGenHeadline(bool* warn) {
 
 void DrawFrameGenStatus() {
     ImGui::SeparatorText("Frame generation");
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::unique_lock<std::recursive_mutex> lock(g_mutex, std::try_to_lock);  // never waits (FrameGenHeadline)
+    if (!lock.owns_lock()) {
+        ImGui::TextDisabled("(busy presenting)");
+        return;
+    }
     if (!g_ready) {
         ImGui::TextDisabled("%s: %s", Fsr() ? "FSR" : "Streamline", g_status.c_str());
         return;
